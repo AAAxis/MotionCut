@@ -302,11 +302,11 @@ const ChartScene = ({ s, p }) => {
       <Heading text={s.heading} p={p} />
       <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'center', gap: 36, height: 900, width: '100%' }}>
         {bars.map((b, i) => {
-          const g = spring({ frame: frame - 8 - i * 6, fps, config: { damping: 18 } });
+          const g = spring({ frame: frame - 8 - i * 6, fps, config: { damping: 18, overshootClamping: true } });
           const h = (b.value / max) * 720 * g;
           return (
             <div key={i} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'flex-end', height: '100%' }}>
-              <div style={{ fontSize: 44, fontWeight: 800, color: p.text, opacity: g, marginBottom: 14 }}>{Math.round(b.value * g)}</div>
+              <div style={{ fontSize: 44, fontWeight: 800, color: p.text, opacity: g, marginBottom: 14 }}>{(g >= 0.999 ? b.value : Math.round(b.value * g)).toLocaleString('en-US')}</div>
               <div style={{
                 width: '100%', height: h, borderRadius: '28px 28px 8px 8px',
                 background: i === bars.length - 1 ? `linear-gradient(${p.accent2}, ${p.accent})` : p.card,

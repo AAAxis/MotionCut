@@ -26,6 +26,7 @@ const JOB_ID = /^ex_[a-f0-9]{32}$/;
 const UID = /^[A-Za-z0-9]{6,128}$/;
 
 const queue = [];
+const active = new Set(); // jobs rendering right now
 let running = 0;
 let draining = false;
 
@@ -46,6 +47,8 @@ async function readJson(req) {
 }
 
 async function writeStatus(job, fields) {
+  // A job handed to another replica on shutdown belongs to that replica now.
+  if (job.abandoned) return;
   Object.assign(job.state, fields, { updatedAt: new Date().toISOString() });
   await putBlob(`videos/${job.uid}/${job.jobId}.json`, JSON.stringify(job.state), 'application/json');
 }
@@ -141,7 +144,8 @@ function pump() {
   while (running < CONCURRENCY && queue.length) {
     const job = queue.shift();
     running += 1;
-    runJob(job).finally(() => { running -= 1; pump(); });
+    active.add(job);
+    runJob(job).finally(() => { running -= 1; active.delete(job); pump(); });
   }
   keepAwake();
 }
@@ -223,16 +227,47 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// On scale-in, finish running renders; fail queued ones so the worker refunds them.
+// Hands a queued job to another replica through the public ingress (on a
+// revision change that is the new revision). Returns true when it was accepted.
+async function handOff(job) {
+  if (!SELF_URL) return false;
+  // The ingress may route the first tries back to this draining replica (503).
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      const res = await fetch(`${SELF_URL}/render`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${process.env.RENDER_SECRET}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jobId: job.jobId, uid: job.uid, prompt: job.prompt, seconds: job.seconds, cost: job.state.cost }),
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (res.status === 202) return true;
+    } catch (e) {
+      console.error('[shutdown] hand-off attempt failed', job.jobId, e.message);
+    }
+    await new Promise((r) => setTimeout(r, 3_000));
+  }
+  return false;
+}
+
+// On shutdown (scale-in or a new revision), hand every job to another replica
+// through the public ingress. Running renders restart there: Remotion stops its
+// browser and ffmpeg on SIGTERM, so they cannot finish here. A job nobody takes
+// is marked failed so the worker refunds it.
 process.on('SIGTERM', async () => {
   draining = true;
-  console.log('[shutdown] SIGTERM', { running, queued: queue.length });
-  for (const job of queue.splice(0)) {
-    await writeStatus(job, { status: 'failed', error: 'Rendering was interrupted. Your credits were returned.' }).catch(() => {});
+  const jobs = [...active, ...queue.splice(0)];
+  console.log('[shutdown] SIGTERM', { running, queued: jobs.length - active.size });
+  for (const job of jobs) {
+    job.abandoned = true; // stop this replica's status writes first
+    const moved = await handOff(job);
+    console.log('[shutdown] job', job.jobId, moved ? 'handed off' : 'failed');
+    if (!moved) {
+      job.abandoned = false;
+      await writeStatus(job, { status: 'failed', error: 'Rendering was interrupted. Your credits were returned.' }).catch(() => {});
+      job.abandoned = true;
+    }
   }
-  const wait = setInterval(() => {
-    if (running === 0) { clearInterval(wait); process.exit(0); }
-  }, 500);
+  process.exit(0);
 });
 
 server.listen(PORT, () => console.log(`renderer listening on ${PORT}, bundle ${BUNDLE}, concurrency ${CONCURRENCY}, keepalive ${SELF_URL || 'off'}`));

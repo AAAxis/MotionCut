@@ -40,6 +40,7 @@ Scene types and their fields (every scene also has "voiceover": the narrator lin
 - {"type":"cta","emoji":"","title":"<= 6 words","subtitle":"button text <= 4 words"}
 Rules:
 - Write all on-screen text and voiceover in the language of the request.
+- Never invent product, brand, app or company names; if the request names none, say "your app", "your business" etc.
 - Use only facts given in the request; do not invent statistics. Use stat or chart only when the request gives the numbers or they are common knowledge.
 - Each voiceover line is short and natural; never just read the on-screen text word for word.
 - Vary scene types. Start strong. Emoji must be single emoji characters.`;

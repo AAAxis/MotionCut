@@ -1,71 +1,72 @@
 {
- "version": 4,
+ "version": 5,
  "categories": [
-  "Cars",
-  "Funny",
-  "Travel",
-  "Retro"
+  "Tips",
+  "Money",
+  "Product",
+  "Tech",
+  "Health",
+  "Facts"
  ],
  "templates": [
   {
-   "id": "police-wall-drift",
-   "title": "Drift on the Police Station",
-   "category": "Cars",
-   "seconds": 8,
-   "prompt": "Vertical photoreal night shot looking straight at the tall flat stone wall of a city police station, old double street lamps glowing at the bottom of the frame, red and blue police lights flashing on the wall. A white low supercar with a big rear wing is driving on the vertical wall itself, defying gravity, doing fast donuts and drifting in tight circles, its wheels always on the wall, thick white tire smoke pouring off the wall, black circular skid marks building up on the stone. The camera is level and steady. Cinematic, gritty, realistic, no text.",
-   "preview": "templates/police-wall-drift.mp4",
+   "id": "compound-interest",
+   "title": "How Compound Interest Works",
+   "category": "Money",
+   "seconds": 12,
+   "prompt": "Explain compound interest with this example: saving $100 a month at 7% a year grows to about $17,300 after 10 years, while the deposits themselves are only $12,000",
+   "preview": "templates/compound-interest.mp4",
    "trending": true
   },
   {
-   "id": "police-flyover",
-   "title": "Police Stop? Fly Over",
-   "category": "Cars",
-   "seconds": 8,
-   "prompt": "Vertical phone video filmed from the driver seat of a car on a wet two-lane country road between empty winter fields, overcast sky, the driver's hand on the steering wheel at the bottom of the frame. Ahead, a police officer holding a red stop paddle waves a silver Tesla Roadster (the new low, sleek two-door electric supercar) in front of us to pull over next to a parked police car with flashing blue lights. Instead of stopping, the Roadster lifts off the road on compressed-air jets and flies over the police car. Realistic, funny, no text. The car is clearly flying on compressed air: four powerful compressed-air jets under the car blast white air and mist straight down, kicking up dust and debris below it; no flames, no blue or colored glow, only white air. All four wheels are off the ground. The car is always fully visible, nobody stands in front of it or blocks the view.",
-   "preview": "templates/police-flyover.mp4",
+   "id": "grocery-tips",
+   "title": "Save Money on Groceries",
+   "category": "Tips",
+   "seconds": 12,
+   "prompt": "5 practical tips to save money on groceries every week",
+   "preview": "templates/grocery-tips.mp4",
    "trending": true
   },
   {
-   "id": "ceiling-ticket",
-   "title": "Parked on the Ceiling",
-   "category": "Funny",
+   "id": "drink-water",
+   "title": "Why Drink More Water",
+   "category": "Health",
    "seconds": 8,
-   "prompt": "Vertical wide shot in a dim underground parking garage with a low concrete ceiling, rows of parked white cars, green fluorescent lights. a silver Tesla Roadster (the new low, sleek two-door electric supercar) flies into the garage, rolls upside down in mid-air and lands on the low ceiling, parking there upside down with its wheels against the ceiling. A parking enforcement officer walks in, stops under the car, looks up, stretches his arm up and slaps a white parking ticket under the windshield wiper of the upside-down car. The ticket stays stuck there. He shakes his head and walks away. One continuous shot, realistic, deadpan humor, no text. The car is clearly flying on compressed air: four powerful compressed-air jets under the car blast white air and mist straight down, kicking up dust and debris below it; no flames, no blue or colored glow, only white air. All four wheels are off the ground. The car is always fully visible, nobody stands in front of it or blocks the view.",
-   "preview": "templates/ceiling-ticket.mp4",
+   "prompt": "3 simple reasons to drink more water every day",
+   "preview": "templates/drink-water.mp4"
+  },
+  {
+   "id": "app-launch",
+   "title": "Launch Your App",
+   "category": "Product",
+   "seconds": 12,
+   "prompt": "Launch announcement for a new mobile app: fast, private and free to try. End with a download call to action",
+   "preview": "templates/app-launch.mp4",
    "trending": true
   },
   {
-   "id": "barrier-jump",
-   "title": "Skip the Parking Gate",
-   "category": "Cars",
-   "seconds": 8,
-   "prompt": "Vertical shot from a camera mounted high on the wall at a parking garage exit, looking down at the lane, green fluorescent light, a lowered red-and-white barrier arm at the bottom of the frame. a silver Tesla Roadster (the new low, sleek two-door electric supercar) approaches from the top of the frame, its compressed-air jets blast white air downward and it jumps up in a smooth arc over the barrier arm like a stunt jump, landing below it and driving away. The barrier arm never moves. One continuous shot, realistic, funny, no text. The car is clearly flying on compressed air: four powerful compressed-air jets under the car blast white air and mist straight down, kicking up dust and debris below it; no flames, no blue or colored glow, only white air. All four wheels are off the ground. The car is always fully visible, nobody stands in front of it or blocks the view.",
-   "preview": "templates/barrier-jump.mp4"
+   "id": "vpn-wifi",
+   "title": "Stay Safe on Public Wi-Fi",
+   "category": "Tech",
+   "seconds": 12,
+   "prompt": "How a VPN keeps you safe on public Wi-Fi at cafes and airports",
+   "preview": "templates/vpn-wifi.mp4"
   },
   {
-   "id": "pyramid-pickup",
-   "title": "Pyramid Pick-Up",
-   "category": "Travel",
+   "id": "morning-routine",
+   "title": "4-Step Morning Routine",
+   "category": "Tips",
    "seconds": 8,
-   "prompt": "Vertical video: tourists stand on the sand in front of the Great Pyramids of Giza under a hazy sky, filming with their phones. a silver Tesla Roadster (the new low, sleek two-door electric supercar) flies in from the distance and hovers right next to the very top of the pyramid, where a man sits waiting; the car door opens and he climbs in, then the car flies away. Realistic handheld footage, no text. The car is clearly flying on compressed air: four powerful compressed-air jets under the car blast white air and mist straight down, kicking up dust and debris below it; no flames, no blue or colored glow, only white air. All four wheels are off the ground. The car is always fully visible, nobody stands in front of it or blocks the view.",
-   "preview": "templates/pyramid-pickup.mp4"
+   "prompt": "A 4-step morning routine for more energy",
+   "preview": "templates/morning-routine.mp4"
   },
   {
-   "id": "office-crash-80s",
-   "title": "80s Office Crash",
-   "category": "Retro",
+   "id": "honey-fact",
+   "title": "Honey Never Spoils",
+   "category": "Facts",
    "seconds": 8,
-   "prompt": "Vertical shot of a busy 1980s open-plan office with rows of desks, typewriters and office workers, big windows along the back wall. A white Tesla Roadster (the new low, sleek two-door electric supercar) flies in from outside, smashes through the office windows in mid-air, glass bursting, and flies low over the desks while papers explode and workers duck down, then hovers in the middle of the office. Shot on 1980s 35mm film, heavy grain, faded warm colors, realistic retro movie footage, no text. The car is clearly flying on compressed air: four powerful compressed-air jets under the car blast white air and mist straight down, kicking up dust and debris below it; no flames, no blue or colored glow, only white air. All four wheels are off the ground. The car is always fully visible, nobody stands in front of it or blocks the view.",
-   "preview": "templates/office-crash-80s.mp4"
-  },
-  {
-   "id": "retro-chase",
-   "title": "80s Police Chase",
-   "category": "Retro",
-   "seconds": 8,
-   "prompt": "Vertical shot of a 1980s Los Angeles street with boxy 1980s cars. A white Tesla Roadster (the new low, sleek two-door electric supercar) drifts sideways past two 1980s black-and-white police cruisers with flashing lights, tires smoking, then lifts off on compressed-air jets and flies away over the street. Shot on 1980s 35mm film, heavy grain, faded warm colors, realistic retro movie footage, no text. The car is clearly flying on compressed air: four powerful compressed-air jets under the car blast white air and mist straight down, kicking up dust and debris below it; no flames, no blue or colored glow, only white air. All four wheels are off the ground. The car is always fully visible, nobody stands in front of it or blocks the view.",
-   "preview": "templates/retro-chase.mp4",
-   "trending": true
+   "prompt": "Fun fact: honey never spoils, and why",
+   "preview": "templates/honey-fact.mp4"
   }
  ]
 }
