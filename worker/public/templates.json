@@ -1,0 +1,72 @@
+{
+ "version": 5,
+ "categories": [
+  "Tips",
+  "Money",
+  "Product",
+  "Tech",
+  "Health",
+  "Facts"
+ ],
+ "templates": [
+  {
+   "id": "compound-interest",
+   "title": "How Compound Interest Works",
+   "category": "Money",
+   "seconds": 12,
+   "prompt": "Explain compound interest with this example: saving $100 a month at 7% a year grows to about $17,300 after 10 years, while the deposits themselves are only $12,000",
+   "preview": "templates/compound-interest.mp4",
+   "trending": true
+  },
+  {
+   "id": "grocery-tips",
+   "title": "Save Money on Groceries",
+   "category": "Tips",
+   "seconds": 12,
+   "prompt": "5 practical tips to save money on groceries every week",
+   "preview": "templates/grocery-tips.mp4",
+   "trending": true
+  },
+  {
+   "id": "drink-water",
+   "title": "Why Drink More Water",
+   "category": "Health",
+   "seconds": 8,
+   "prompt": "3 simple reasons to drink more water every day",
+   "preview": "templates/drink-water.mp4"
+  },
+  {
+   "id": "app-launch",
+   "title": "Launch Your App",
+   "category": "Product",
+   "seconds": 12,
+   "prompt": "Launch announcement for a new mobile app: fast, private and free to try. End with a download call to action",
+   "preview": "templates/app-launch.mp4",
+   "trending": true
+  },
+  {
+   "id": "vpn-wifi",
+   "title": "Stay Safe on Public Wi-Fi",
+   "category": "Tech",
+   "seconds": 12,
+   "prompt": "How a VPN keeps you safe on public Wi-Fi at cafes and airports",
+   "preview": "templates/vpn-wifi.mp4"
+  },
+  {
+   "id": "morning-routine",
+   "title": "4-Step Morning Routine",
+   "category": "Tips",
+   "seconds": 8,
+   "prompt": "A 4-step morning routine for more energy",
+   "preview": "templates/morning-routine.mp4"
+  },
+  {
+   "id": "honey-fact",
+   "title": "Honey Never Spoils",
+   "category": "Facts",
+   "seconds": 8,
+   "prompt": "Fun fact: honey never spoils, and why",
+   "preview": "templates/honey-fact.mp4"
+  }
+ ]
+}

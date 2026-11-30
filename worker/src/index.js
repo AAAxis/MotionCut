@@ -1,266 +1,41 @@
 /**
  * CreatorAI Cloudflare Worker
  *
- * Proxies: fal.ai (video generation), Replicate (TTS/video)
- * Direct:  Supabase (credits, users, generations, rate limits)
+ * AI runs on our Azure AI Foundry resource; there is no database.
+ *   Explainers — video generation. Azure retired Sora 2 on 2026-11-02 and has
+ *                no other video model, so each clip is an animated explainer
+ *                rendered by motioncut-renderer (../renderer, Azure Container
+ *                Apps): GPT plans the scenes, Azure TTS narrates, Remotion
+ *                renders. Results live in Azure Blob Storage for 30 days.
+ *   GPT-5 mini — the app's planner (scene scripts, clip prompts, timeline edits).
  *
  * Routes:
- *   POST /api/auth/token         — Register/update user
- *   POST /api/credits/get        — Get user credits
- *   POST /api/credits/add        — Add credits (IAP)
- *   POST /api/credits/check      — Check if enough credits
- *   POST /api/credits/deduct     — Deduct credits
- *   POST /api/create/generate    — Start AI video generation (fal.ai)
- *   GET  /api/create/status/:id  — Poll generation status
- *   POST /api/ai/script          — Generate ad script/captions with real AI
+ *   POST /api/create/generate    — Start a clip (any modelId; old apps send openai/sora-2)
+ *   GET  /api/create/status/:id  — Poll a clip
+ *   GET  /api/create/video/:id   — Download a finished clip (MP4)
+ *   POST /api/ai/script          — Ad scene script (JSON)
+ *   POST /api/ai/chat            — One chat completion
+ *   POST /api/auth/token         — No-op; shipped app versions still call it
  *   GET  /health                 — Health check
+ *   GET  /templates.json         — Home screen templates (static, from public/)
+ *   GET  /templates/:id.mp4      — Template preview loops (static, from public/)
+ *
+ * Access: generate, chat and script need a Firebase ID token (Authorization:
+ * Bearer) from project FIREBASE_PROJECT_ID.
+ * Credits: RevenueCat in-app currency CREDIT_CODE, 1 credit = 1 second of
+ * video. Generate deducts the cost up front (idempotent) and refunds when the
+ * renderer refuses the job, the job fails or it times out. Pro and credit
+ * packs grant credits in RevenueCat (product grants), so there is no database.
+ * Status and video downloads are open: their ids are unguessable and cost
+ * nothing to read. Per-user rate limits: SORA_LIMITER (videos), CHAT_LIMITER.
+ *
+ *   GET  /api/credits             — Signed-in user's credit balance
+ *   POST /api/account/delete      — Delete the signed-in user's RevenueCat record,
+ *                                   rendered videos and old Sora backups
+ *
+ * Old Sora clips: until early December 2026 their 30-day backups in Firebase
+ * Storage (backups/<uid>/<video id>.mp4, GCS_SERVICE_ACCOUNT) still download.
  */
-
-// ── Config ───────────────────────────────────────────────────────────
-// Tuned so 100 promo credits ≈ 1 generation (5s clip)
-// Must match the MODELS array in src/components/create/unified-input.tsx.
-// Cost is floored to 10 credits per video minimum (see calculateCost).
-const MODEL_CREDITS_PER_SECOND = {
-  'wan-video/wan-2.2-turbo': 2,       // hosted Wan2.2 A14B Turbo on fal.ai
-  'bytedance/seedance-1-lite': 2,     // 5s = 10  (welcome-pack tier)
-  'wan-video/wan-2.5-t2v-fast': 2,    // 5s = 10
-  'bytedance/seedance-1-pro': 14,     // 5s = 70
-  'kwaivgi/kling-v1.6-standard': 14,  // 5s = 70
-  'kwaivgi/kling-v2.1': 16,           // 5s = 80
-  'kwaivgi/kling-v3.0': 20,           // 5s = 100
-  'minimax/video-01': 24,             // 5s = 120
-  'google/veo-3.1-fast': 24,          // 5s = 120
-  'google/veo-3.1': 32,               // 5s = 160
-  'runway/gen-4.5': 32,               // 5s = 160
-};
-
-const FREE_CREDITS = 10;
-const RATE_LIMITS = {
-  free: { dailyGenerations: 10, cooldownSeconds: 30 },
-  paid: { dailyGenerations: 100, cooldownSeconds: 5 },
-};
-
-const IAP_PRODUCTS = {
-  'credits_10': 10,    // welcome pack — covers 1 Seedance Lite 5s video
-  'credits_100': 100,
-  'credits_200': 200,
-  'credits_300': 300,
-  'com.creator.10': 10,
-  'com.creator.100': 100,
-  'com.creator.200': 200,
-  'com.creator.300': 300,
-};
-
-function calculateCost(modelId, duration) {
-  const perSecond = MODEL_CREDITS_PER_SECOND[modelId] || 2;
-  return Math.max(10, Math.ceil(perSecond * duration));
-}
-
-// ── Supabase Storage: copy remote file to permanent storage ─────────
-const STORAGE_BUCKET = 'generation-inputs';
-
-async function copyToStorage(env, sourceUrl, storagePath, contentType) {
-  // Download from fal.media (or wherever).
-  const dlRes = await fetch(sourceUrl);
-  if (!dlRes.ok) throw new Error(`Download failed: ${dlRes.status}`);
-  const blob = await dlRes.arrayBuffer();
-
-  // Upload to Supabase Storage via the S3-compatible REST API.
-  const key = env.SUPABASE_SERVICE_KEY || env.SUPABASE_ANON_KEY;
-  const uploadUrl = `${env.SUPABASE_URL}/storage/v1/object/${STORAGE_BUCKET}/${storagePath}`;
-  const upRes = await fetch(uploadUrl, {
-    method: 'POST',
-    headers: {
-      'apikey': key,
-      'Authorization': `Bearer ${key}`,
-      'Content-Type': contentType,
-      'x-upsert': 'true',
-    },
-    body: blob,
-  });
-  if (!upRes.ok) {
-    const err = await upRes.text();
-    throw new Error(`Upload failed: ${upRes.status} ${err.slice(0, 200)}`);
-  }
-
-  // Return the public URL.
-  return `${env.SUPABASE_URL}/storage/v1/object/public/${STORAGE_BUCKET}/${storagePath}`;
-}
-
-// ── Supabase helpers ─────────────────────────────────────────────────
-async function supabase(env, method, table, options = {}) {
-  const { filter, body, select, order, single } = options;
-  let url = `${env.SUPABASE_URL}/rest/v1/${table}`;
-
-  const params = [];
-  if (filter) params.push(filter);
-  if (select) params.push(`select=${select}`);
-  if (order) params.push(`order=${order}`);
-  if (params.length) url += '?' + params.join('&');
-
-  const headers = {
-    'apikey': env.SUPABASE_SERVICE_KEY || env.SUPABASE_ANON_KEY,
-    'Authorization': `Bearer ${env.SUPABASE_SERVICE_KEY || env.SUPABASE_ANON_KEY}`,
-    'Content-Type': 'application/json',
-    'Prefer': 'return=representation',
-  };
-
-  if (method === 'PATCH' || method === 'DELETE') {
-    // Don't override Prefer for these
-  }
-  if (options.upsert) {
-    headers['Prefer'] = 'return=representation,resolution=merge-duplicates';
-  }
-
-  const res = await fetch(url, {
-    method,
-    headers,
-    body: body ? JSON.stringify(body) : undefined,
-  });
-
-  if (!res.ok) {
-    const err = await res.text();
-    throw new Error(`Supabase ${method} ${table}: ${res.status} ${err}`);
-  }
-
-  const text = await res.text();
-  if (!text) return null;
-  const data = JSON.parse(text);
-  return single ? data[0] : data;
-}
-
-async function getUser(env, userId) {
-  const rows = await supabase(env, 'GET', 'app_users', {
-    filter: `id=eq.${userId}`,
-    select: '*',
-  });
-  return rows?.[0] || null;
-}
-
-async function getUserByEmail(env, email) {
-  if (!email) return null;
-  const rows = await supabase(env, 'GET', 'app_users', {
-    filter: `email=eq.${email}`,
-    select: '*',
-  });
-  return rows?.[0] || null;
-}
-
-async function upsertUser(env, data) {
-  return supabase(env, 'POST', 'app_users', { body: data, upsert: true });
-}
-
-// ── fal.ai helpers ───────────────────────────────────────────────────
-const FAL_VIDEO_MODEL = 'fal-ai/pixverse/v4/text-to-video';
-
-// Per-model fal.ai endpoint mapping. Keys match the modelId sent from the
-// frontend (src/components/create/unified-input.tsx). Each entry provides:
-//   - t2vFal: fal endpoint for text-to-video
-//   - i2vFal: fal endpoint for image-to-video (optional; falls back to t2vFal)
-//   - t2v(prompt, duration): build request body for text-to-video
-//   - i2v(prompt, imageUrl, duration): build request body for image-to-video
-// NOTE: Endpoint paths and parameter names are the current best guess from
-// fal.ai docs as of 2026-04. If a model returns 404 or "invalid input",
-// verify the path at https://fal.ai/models and adjust here.
-const MODEL_CONFIGS = {
-  // ── Budget ──
-  'wan-video/wan-2.2-turbo': {
-    t2vFal: 'fal-ai/wan/v2.2-a14b/text-to-video/turbo',
-    i2vFal: 'fal-ai/wan/v2.2-a14b/image-to-video/turbo',
-    t2v: (prompt) => ({ prompt }),
-    i2v: (prompt, imageUrl) => ({ prompt, image_url: imageUrl }),
-  },
-  'bytedance/seedance-1-lite': {
-    t2vFal: 'fal-ai/bytedance/seedance/v1/lite/text-to-video',
-    i2vFal: 'fal-ai/bytedance/seedance/v1/lite/image-to-video',
-    t2v: (prompt, duration) => ({ prompt, duration: String(duration <= 5 ? 5 : 10), aspect_ratio: '9:16', resolution: '720p' }),
-    i2v: (prompt, imageUrl, duration) => ({ prompt, image_url: imageUrl, duration: String(duration <= 5 ? 5 : 10), aspect_ratio: '9:16', resolution: '720p' }),
-  },
-  'wan-video/wan-2.5-t2v-fast': {
-    t2vFal: 'fal-ai/wan/v2.5/text-to-video/fast',
-    i2vFal: 'fal-ai/wan/v2.5/image-to-video/fast',
-    t2v: (prompt, duration) => ({ prompt, duration: String(duration <= 5 ? 5 : 8), aspect_ratio: '9:16', resolution: '720p' }),
-    i2v: (prompt, imageUrl, duration) => ({ prompt, image_url: imageUrl, duration: String(duration <= 5 ? 5 : 8), aspect_ratio: '9:16', resolution: '720p' }),
-  },
-  // ── Standard ──
-  'bytedance/seedance-1-pro': {
-    t2vFal: 'fal-ai/bytedance/seedance/v1/pro/text-to-video',
-    i2vFal: 'fal-ai/bytedance/seedance/v1/pro/image-to-video',
-    t2v: (prompt, duration) => ({ prompt, duration: String(duration <= 5 ? 5 : 10), aspect_ratio: '9:16', resolution: '1080p' }),
-    i2v: (prompt, imageUrl, duration) => ({ prompt, image_url: imageUrl, duration: String(duration <= 5 ? 5 : 10), aspect_ratio: '9:16', resolution: '1080p' }),
-  },
-  'kwaivgi/kling-v1.6-standard': {
-    t2vFal: 'fal-ai/kling-video/v1.6/standard/text-to-video',
-    i2vFal: 'fal-ai/kling-video/v1.6/standard/image-to-video',
-    t2v: (prompt, duration) => ({ prompt, duration: String(duration <= 5 ? 5 : 10), aspect_ratio: '9:16' }),
-    i2v: (prompt, imageUrl, duration) => ({ prompt, image_url: imageUrl, duration: String(duration <= 5 ? 5 : 10), aspect_ratio: '9:16' }),
-  },
-  'kwaivgi/kling-v2.1': {
-    t2vFal: 'fal-ai/kling-video/v2.1/master/text-to-video',
-    i2vFal: 'fal-ai/kling-video/v2.1/master/image-to-video',
-    t2v: (prompt, duration) => ({ prompt, duration: String(duration <= 5 ? 5 : 10), aspect_ratio: '9:16' }),
-    i2v: (prompt, imageUrl, duration) => ({ prompt, image_url: imageUrl, duration: String(duration <= 5 ? 5 : 10), aspect_ratio: '9:16' }),
-  },
-  'kwaivgi/kling-v3.0': {
-    t2vFal: 'fal-ai/kling-video/v2.5-turbo/pro/text-to-video',
-    i2vFal: 'fal-ai/kling-video/v2.5-turbo/pro/image-to-video',
-    t2v: (prompt, duration) => ({ prompt, duration: String(duration <= 5 ? 5 : 10), aspect_ratio: '9:16' }),
-    i2v: (prompt, imageUrl, duration) => ({ prompt, image_url: imageUrl, duration: String(duration <= 5 ? 5 : 10), aspect_ratio: '9:16' }),
-  },
-  // ── Premium ──
-  'minimax/video-01': {
-    t2vFal: 'fal-ai/minimax/hailuo-02/standard/text-to-video',
-    i2vFal: 'fal-ai/minimax/hailuo-02/standard/image-to-video',
-    t2v: (prompt) => ({ prompt, prompt_optimizer: true }),
-    i2v: (prompt, imageUrl) => ({ prompt, image_url: imageUrl, prompt_optimizer: true }),
-  },
-  'google/veo-3.1-fast': {
-    t2vFal: 'fal-ai/veo3/fast',
-    i2vFal: 'fal-ai/veo3/fast/image-to-video',
-    t2v: (prompt) => ({ prompt, aspect_ratio: '9:16', generate_audio: true }),
-    i2v: (prompt, imageUrl) => ({ prompt, image_url: imageUrl, aspect_ratio: '9:16', generate_audio: true }),
-  },
-  'google/veo-3.1': {
-    t2vFal: 'fal-ai/veo3',
-    i2vFal: 'fal-ai/veo3/image-to-video',
-    t2v: (prompt) => ({ prompt, aspect_ratio: '9:16', generate_audio: true }),
-    i2v: (prompt, imageUrl) => ({ prompt, image_url: imageUrl, aspect_ratio: '9:16', generate_audio: true }),
-  },
-  'runway/gen-4.5': {
-    // Runway Gen-4 on fal: image-to-video is the primary mode.
-    t2vFal: 'fal-ai/runway-gen4/turbo/image-to-video',
-    i2vFal: 'fal-ai/runway-gen4/turbo/image-to-video',
-    t2v: (prompt, duration) => ({ prompt, duration: duration <= 5 ? 5 : 10, aspect_ratio: '9:16' }),
-    i2v: (prompt, imageUrl, duration) => ({ prompt, image_url: imageUrl, duration: duration <= 5 ? 5 : 10, aspect_ratio: '9:16' }),
-  },
-};
-
-// Default config used when an unknown modelId is sent.
-const DEFAULT_MODEL_ID = 'wan-video/wan-2.2-turbo';
-const DEFAULT_MODEL_CONFIG = MODEL_CONFIGS[DEFAULT_MODEL_ID];
-
-async function falSubmit(env, modelId, input) {
-  const url = `https://queue.fal.run/${modelId}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Key ${env.FAL_KEY}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(input),
-  });
-  const data = await safeJson(res);
-  console.log('[falSubmit]', { url, httpStatus: res.status, data: JSON.stringify(data).slice(0, 500) });
-  return data;
-}
-
-// Compute the fal queue path for status/result polling. fal.ai expects the
-// SAME path that was used to submit (no stripping). Older pixverse model used
-// a shortened base, but the modern seedance/kling/veo endpoints require the
-// full path.
-function falBasePath(modelId) {
-  return modelId;
-}
 
 async function safeJson(res) {
   const text = await res.text();
@@ -268,83 +43,384 @@ async function safeJson(res) {
   try { return JSON.parse(text); } catch { return { _raw: text.slice(0, 300) }; }
 }
 
-function safeFilename(name, fallback) {
-  const clean = String(name || '')
-    .replace(/[^\w.\-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 120);
-  return clean || fallback;
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
+  });
 }
 
-async function uploadToStorage(env, bytes, storagePath, contentType) {
-  const key = env.SUPABASE_SERVICE_KEY || env.SUPABASE_ANON_KEY;
-  if (!env.SUPABASE_URL || !key) throw new Error('Storage is not configured');
+async function withinLimit(limiter, key) {
+  if (!limiter) return true;
+  const { success } = await limiter.limit({ key });
+  return success;
+}
 
-  const uploadUrl = `${env.SUPABASE_URL}/storage/v1/object/${STORAGE_BUCKET}/${storagePath}`;
-  const upRes = await fetch(uploadUrl, {
+// ── Access: Firebase sign-in + RevenueCat Pro ───────────────────────
+const FIREBASE_JWKS_URL = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+let firebaseKeys = { keys: new Map(), expiresAt: 0 };
+
+function base64UrlDecode(part) {
+  const b64 = part.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(part.length / 4) * 4, '=');
+  return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+}
+
+async function firebaseKey(kid) {
+  if (Date.now() > firebaseKeys.expiresAt || !firebaseKeys.keys.has(kid)) {
+    const res = await fetch(FIREBASE_JWKS_URL);
+    if (!res.ok) throw new Error(`Firebase keys HTTP ${res.status}`);
+    const { keys } = await res.json();
+    const maxAge = Number((res.headers.get('cache-control') || '').match(/max-age=(\d+)/)?.[1] || 3600);
+    const imported = new Map();
+    for (const jwk of keys) {
+      imported.set(jwk.kid, await crypto.subtle.importKey(
+        'jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify'],
+      ));
+    }
+    firebaseKeys = { keys: imported, expiresAt: Date.now() + maxAge * 1000 };
+  }
+  return firebaseKeys.keys.get(kid);
+}
+
+// Returns the Firebase uid, or null when the token is missing or invalid.
+async function verifyFirebaseToken(request, env) {
+  const token = (request.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const header = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[0])));
+    const claims = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[1])));
+    if (header.alg !== 'RS256' || !header.kid) return null;
+    const key = await firebaseKey(header.kid);
+    if (!key) return null;
+    const valid = await crypto.subtle.verify(
+      'RSASSA-PKCS1-v1_5', key, base64UrlDecode(parts[2]),
+      new TextEncoder().encode(`${parts[0]}.${parts[1]}`),
+    );
+    const now = Math.floor(Date.now() / 1000);
+    const project = env.FIREBASE_PROJECT_ID;
+    if (!valid || claims.aud !== project || claims.iss !== `https://securetoken.google.com/${project}`) return null;
+    if (!claims.sub || claims.exp < now || claims.iat > now + 60) return null;
+    return claims.sub;
+  } catch (e) {
+    console.error('[auth] token check failed', e.message);
+    return null;
+  }
+}
+
+
+// ── Credits (RevenueCat in-app currency) ────────────────────────────
+const CREDIT_CODE = 'CRD';
+
+function rcCustomerUrl(env, uid, suffix = '') {
+  return `https://api.revenuecat.com/v2/projects/${env.REVENUECAT_PROJECT_ID}/customers/${encodeURIComponent(uid)}${suffix}`;
+}
+
+async function creditBalance(env, uid) {
+  const res = await fetch(rcCustomerUrl(env, uid, '/virtual_currencies'), {
+    headers: { Authorization: `Bearer ${env.REVENUECAT_SECRET_KEY}` },
+  });
+  if (res.status === 404) return 0;
+  if (!res.ok) throw new Error(`RevenueCat balance HTTP ${res.status}`);
+  const { items } = await res.json();
+  const entry = (items || []).find((c) => (c.currency_code || c.code) === CREDIT_CODE);
+  return Number(entry?.balance) || 0;
+}
+
+// Adds (positive) or deducts (negative) credits. Returns 'ok', 'insufficient'
+// or throws. The idempotency key makes a retried request apply only once.
+async function adjustCredits(env, uid, delta, idempotencyKey) {
+  const res = await fetch(rcCustomerUrl(env, uid, '/virtual_currencies/transactions'), {
     method: 'POST',
     headers: {
-      'apikey': key,
-      'Authorization': `Bearer ${key}`,
-      'Content-Type': contentType || 'application/octet-stream',
-      'x-upsert': 'true',
+      Authorization: `Bearer ${env.REVENUECAT_SECRET_KEY}`,
+      'Content-Type': 'application/json',
+      'Idempotency-Key': idempotencyKey,
     },
-    body: bytes,
+    body: JSON.stringify({ adjustments: { [CREDIT_CODE]: delta } }),
   });
-
-  if (!upRes.ok) {
-    const err = await upRes.text();
-    throw new Error(`Upload failed: ${upRes.status} ${err.slice(0, 200)}`);
-  }
-
-  return `${env.SUPABASE_URL}/storage/v1/object/public/${STORAGE_BUCKET}/${storagePath}`;
+  if (res.ok) return 'ok';
+  // Not enough credits (422), or a customer RevenueCat has never seen (404).
+  if (delta < 0 && (res.status === 422 || res.status === 404)) return 'insufficient';
+  throw new Error(`RevenueCat credits HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
 }
 
-async function handleUploadImage(request, env) {
-  const form = await request.formData();
-  const userId = String(form.get('userId') || 'anonymous');
-  const file = form.get('image');
-  if (!file || typeof file.arrayBuffer !== 'function') {
-    return json({ error: 'image file is required' }, 400);
+// Signed-in user, credits checked per video. Returns { uid } or { response }.
+async function requireUser(request, env) {
+  if (!env.FIREBASE_PROJECT_ID || !env.REVENUECAT_PROJECT_ID || !env.REVENUECAT_SECRET_KEY) {
+    return { response: json({ error: 'Server access check is not configured', code: 'not_configured' }, 503) };
+  }
+  const uid = await verifyFirebaseToken(request, env);
+  if (!uid) return { response: json({ error: 'Sign in to create videos', code: 'sign_in_required' }, 401) };
+  return { uid };
+}
+
+async function handleCredits(request, env) {
+  const access = await requireUser(request, env);
+  if (access.response) return access.response;
+  try {
+    return json({ credits: await creditBalance(env, access.uid), perSecond: 1 });
+  } catch (e) {
+    return json({ error: e.message }, 503);
+  }
+}
+
+// Deletes the RevenueCat customer, rendered videos and old Sora backups of the signed-in user
+// (the app has just deleted the Firebase account; its token is still valid).
+async function handleAccountDelete(request, env) {
+  const access = await requireUser(request, env);
+  if (access.response) return access.response;
+  const res = await fetch(rcCustomerUrl(env, access.uid), {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${env.REVENUECAT_SECRET_KEY}` },
+  });
+  console.log('[account] delete RevenueCat customer', { status: res.status });
+  const [backups, videos] = await Promise.all([
+    deleteBackups(env, access.uid).catch((e) => { console.error('[backup] delete failed', e.message); return -1; }),
+    deleteRenderedVideos(env, access.uid).catch((e) => { console.error('[videos] delete failed', e.message); return -1; }),
+  ]);
+  console.log('[account] deleted backups and videos', { backups, videos });
+  return json({ ok: res.ok || res.status === 404 });
+}
+
+// ── Firebase Storage backups ─────────────────────────────────────────
+const BACKUP_BUCKET = 'ai-editor-5101c.firebasestorage.app';
+let gcsToken = null; // { token, expires } — reused while this isolate lives
+
+function base64Url(bytes) {
+  return btoa(String.fromCharCode(...new Uint8Array(bytes)))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+// OAuth access token for the backup service account (signed JWT grant).
+async function gcsAccessToken(env) {
+  if (gcsToken && gcsToken.expires > Date.now() + 60_000) return gcsToken.token;
+  const sa = JSON.parse(env.GCS_SERVICE_ACCOUNT);
+  const now = Math.floor(Date.now() / 1000);
+  const encode = (obj) => base64Url(new TextEncoder().encode(JSON.stringify(obj)));
+  const unsigned = `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode({
+    iss: sa.client_email,
+    scope: 'https://www.googleapis.com/auth/devstorage.read_write',
+    aud: 'https://oauth2.googleapis.com/token',
+    iat: now,
+    exp: now + 3600,
+  })}`;
+  const der = Uint8Array.from(atob(sa.private_key.replace(/-----[^-]+-----|\s/g, '')), (c) => c.charCodeAt(0));
+  const key = await crypto.subtle.importKey('pkcs8', der, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
+  const signature = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(unsigned));
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${unsigned}.${base64Url(signature)}`,
+  });
+  const data = await safeJson(res);
+  if (!data.access_token) throw new Error(`GCS token HTTP ${res.status}`);
+  gcsToken = { token: data.access_token, expires: Date.now() + (data.expires_in || 3600) * 1000 };
+  return gcsToken.token;
+}
+
+function backupObjectUrl(uid, videoId, suffix = '') {
+  const name = encodeURIComponent(`backups/${uid}/${videoId}.mp4`);
+  return `https://storage.googleapis.com/storage/v1/b/${BACKUP_BUCKET}/o/${name}${suffix}`;
+}
+
+async function deleteBackups(env, uid) {
+  if (!env.GCS_SERVICE_ACCOUNT) return 0;
+  const token = await gcsAccessToken(env);
+  const prefix = encodeURIComponent(`backups/${uid}/`);
+  const list = await safeJson(await fetch(`https://storage.googleapis.com/storage/v1/b/${BACKUP_BUCKET}/o?prefix=${prefix}&fields=items(name)`, {
+    headers: { Authorization: `Bearer ${token}` },
+  }));
+  const items = list.items || [];
+  await Promise.all(items.map((item) => fetch(
+    `https://storage.googleapis.com/storage/v1/b/${BACKUP_BUCKET}/o/${encodeURIComponent(item.name)}`,
+    { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } },
+  )));
+  return items.length;
+}
+
+// ── Azure Blob Storage (rendered videos) ─────────────────────────────
+// The renderer writes videos/<uid>/<job id>.mp4 and .json (status). The worker
+// reads them with BLOB_SAS (read/list/delete). A lifecycle rule on the storage
+// account deletes them after 30 days.
+function blobUrl(env, name, query = '') {
+  const base = String(env.BLOB_CONTAINER_URL || '').replace(/\/+$/, '');
+  const sas = String(env.BLOB_SAS || '').replace(/^\?/, '');
+  const path = name ? `/${name.split('/').map(encodeURIComponent).join('/')}` : '';
+  return `${base}${path}?${query ? `${query}&` : ''}${sas}`;
+}
+
+async function readJobStatus(env, uid, jobId) {
+  const res = await fetch(blobUrl(env, `videos/${uid}/${jobId}.json`), { headers: { 'x-ms-version': '2023-11-03' } });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`Blob status HTTP ${res.status}`);
+  // Blob Storage may prefix JSON with a byte-order mark.
+  return JSON.parse((await res.text()).replace(/^﻿/, ''));
+}
+
+async function deleteRenderedVideos(env, uid) {
+  if (!env.BLOB_CONTAINER_URL || !env.BLOB_SAS) return 0;
+  const list = await fetch(blobUrl(env, '', `restype=container&comp=list&prefix=${encodeURIComponent(`videos/${uid}/`)}`), {
+    headers: { 'x-ms-version': '2023-11-03' },
+  });
+  if (!list.ok) throw new Error(`Blob list HTTP ${list.status}`);
+  const names = [...(await list.text()).matchAll(/<Name>([^<]+)<\/Name>/g)].map((m) => m[1]);
+  await Promise.all(names.map((name) => fetch(blobUrl(env, name), { method: 'DELETE', headers: { 'x-ms-version': '2023-11-03' } })));
+  return names.length;
+}
+
+// ── Explainer videos (renderer on Azure Container Apps) ──────────────
+// Azure retired Sora 2 (2026-11-02) and has no other video model, so clips are
+// now animated explainers: the renderer plans scenes with Azure GPT, narrates
+// them with Azure TTS and renders the MP4 with Remotion. Shipped app versions
+// still send modelId "openai/sora-2"; every model id renders an explainer.
+const EXPLAINER_MODEL_ID = 'motioncut/explainer';
+const EXPLAINER_JOB_ID = /^ex_[a-f0-9]{32}$/;
+const LEGACY_SORA_ID = /^video_[A-Za-z0-9]+$/; // jobs from before 2026-11-02
+const STALE_MS = { queued: 15 * 60_000, planning: 8 * 60_000, rendering: 8 * 60_000 };
+
+// The app asks for 4, 8 or 12 s (the old Sora lengths); keep them.
+function clipSeconds(duration) {
+  if (duration <= 4) return 4;
+  if (duration <= 8) return 8;
+  return 12;
+}
+
+async function handleCreateGenerate(request, env) {
+  const { prompt, duration = 8 } = await request.json();
+  if (!prompt || !String(prompt).trim()) return json({ error: 'prompt is required' }, 400);
+  if (!env.RENDER_URL || !env.RENDER_SECRET || !env.BLOB_CONTAINER_URL || !env.BLOB_SAS) {
+    return json({ error: 'Video rendering is not configured on the server' }, 501);
   }
 
-  const filename = safeFilename(file.name, `${crypto.randomUUID()}.jpg`);
-  const contentType = file.type || 'image/jpeg';
-  const storagePath = `references/${safeFilename(userId, 'anonymous')}/${crypto.randomUUID()}-${filename}`;
-  const bytes = await file.arrayBuffer();
-  const url = await uploadToStorage(env, bytes, storagePath, contentType);
+  const access = await requireUser(request, env);
+  if (access.response) return access.response;
+  if (!(await withinLimit(env.SORA_LIMITER, access.uid))) {
+    return json({ error: 'Too many videos at once. Try again in a minute.' }, 429);
+  }
 
+  // 1 credit per second of video, taken before rendering starts.
+  const seconds = clipSeconds(Number(duration) || 8);
+  const cost = seconds;
+  const jobId = `ex_${crypto.randomUUID().replace(/-/g, '')}`;
+  try {
+    const charged = await adjustCredits(env, access.uid, -cost, `charge-${jobId}`);
+    if (charged === 'insufficient') {
+      const balance = await creditBalance(env, access.uid).catch(() => 0);
+      return json({ error: `Not enough credits: this video needs ${cost}, you have ${balance}.`, code: 'insufficient_credits', cost, credits: balance }, 402);
+    }
+  } catch (e) {
+    console.error('[credits] charge failed', e.message);
+    return json({ error: 'Could not check your credits. Try again.', code: 'credits_unavailable' }, 503);
+  }
+  const refund = () => adjustCredits(env, access.uid, cost, `refund-${jobId}`)
+    .catch((e) => console.error('[credits] refund failed', e.message));
+
+  let res;
+  let data = {};
+  try {
+    // A cold renderer replica takes ~10-20 s to start.
+    res = await fetch(`${String(env.RENDER_URL).replace(/\/+$/, '')}/render`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${env.RENDER_SECRET}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jobId, uid: access.uid, prompt: String(prompt).slice(0, 4000), seconds, cost }),
+      signal: AbortSignal.timeout(45_000),
+    });
+    data = await safeJson(res);
+  } catch (e) {
+    console.error('[render] submit failed', e.message);
+  }
+  console.log('[render] submit', { httpStatus: res?.status, jobId, seconds });
+  if (!res || res.status !== 202) {
+    await refund();
+    return json({ error: data.error ? `Renderer: ${data.error}` : 'Video service is busy. Try again.' }, 502);
+  }
+  // The job id carries the payer so a failed job can be refunded once.
+  return json({ success: true, id: `${jobId}~${access.uid}`, mode: 'text-to-video', model: EXPLAINER_MODEL_ID, status: 'processing', cost });
+}
+
+// Job ids are "<job id>~<firebase uid>" (pre-2026-11 Sora ids may lack the uid).
+function parseJobId(id) {
+  const [videoId, uid] = String(id).split('~');
+  return { videoId, uid: uid && /^[A-Za-z0-9]{6,128}$/.test(uid) ? uid : null };
+}
+
+async function handleCreateStatus(id, env, origin) {
+  const { videoId, uid } = parseJobId(id);
+  const base = { id, mode: 'text-to-video', model: EXPLAINER_MODEL_ID };
+  const videoUrl = `${origin}/api/create/video/${encodeURIComponent(id)}`;
+
+  if (LEGACY_SORA_ID.test(videoId)) {
+    // Azure has deleted Sora jobs; only the 30-day backup can still answer.
+    const backedUp = uid && env.GCS_SERVICE_ACCOUNT && await gcsAccessToken(env)
+      .then((token) => fetch(backupObjectUrl(uid, videoId), { headers: { Authorization: `Bearer ${token}` } }))
+      .then((r) => r.ok).catch(() => false);
+    return json(backedUp
+      ? { ...base, status: 'succeeded', outputUrl: videoUrl, error: null, progress: 100 }
+      : { ...base, status: 'failed', outputUrl: null, error: 'This video is no longer available', progress: 0 });
+  }
+  if (!EXPLAINER_JOB_ID.test(videoId) || !uid) return json({ error: 'Not found' }, 404);
+
+  let job;
+  try {
+    job = await readJobStatus(env, uid, videoId);
+  } catch (e) {
+    // Transient storage error: keep the app polling rather than failing the clip.
+    console.error('[render] status read failed', e.message);
+    return json({ ...base, status: 'processing', outputUrl: null, error: null, progress: 0 });
+  }
+  if (!job) return json({ error: 'Not found' }, 404);
+
+  let status = job.status === 'succeeded' ? 'succeeded' : job.status === 'failed' ? 'failed' : 'processing';
+  let error = job.error || null;
+  // A renderer replica that died mid-job never writes "failed": time it out.
+  const age = Date.now() - Date.parse(job.updatedAt || job.createdAt || 0);
+  if (status === 'processing' && age > (STALE_MS[job.status] || STALE_MS.rendering)) {
+    console.error('[render] job timed out', { videoId, status: job.status, age });
+    status = 'failed';
+    error = 'Rendering timed out. Your credits were returned.';
+  }
+  if (status === 'failed') {
+    // Give the credits back once; the key makes repeat polls a no-op.
+    await adjustCredits(env, uid, Number(job.cost) || 0, `refund-${videoId}`)
+      .catch((e) => console.error('[credits] refund failed', e.message));
+  }
   return json({
-    id: crypto.randomUUID(),
-    name: String(form.get('name') || filename),
-    url,
+    ...base,
+    status,
+    outputUrl: status === 'succeeded' ? videoUrl : null,
+    error: status === 'failed' ? (error || 'Generation failed') : null,
+    progress: Number(job.progress) || 0,
+    duration: Number(job.seconds) || null,
   });
 }
 
-async function handleUploadVideo(request, env) {
-  const form = await request.formData();
-  const userId = String(form.get('userId') || 'anonymous');
-  const file = form.get('video');
-  if (!file || typeof file.arrayBuffer !== 'function') {
-    return json({ error: 'video file is required' }, 400);
+// Streams a finished clip. Explainers come from Blob Storage; pre-November
+// Sora clips only from their 30-day Firebase Storage backup.
+async function handleCreateVideo(id, env, request) {
+  const { videoId, uid } = parseJobId(id);
+  let res = null;
+  if (EXPLAINER_JOB_ID.test(videoId) && uid) {
+    const headers = { 'x-ms-version': '2023-11-03' };
+    const range = request.headers.get('range');
+    if (range) headers.Range = range;
+    res = await fetch(blobUrl(env, `videos/${uid}/${videoId}.mp4`), { headers });
+  } else if (LEGACY_SORA_ID.test(videoId) && uid && env.GCS_SERVICE_ACCOUNT) {
+    const token = await gcsAccessToken(env);
+    res = await fetch(backupObjectUrl(uid, videoId, '?alt=media'), { headers: { Authorization: `Bearer ${token}` } });
+  } else {
+    return json({ error: 'Not found' }, 404);
   }
-
-  const filename = safeFilename(file.name, `${crypto.randomUUID()}.mp4`);
-  const contentType = file.type || 'video/mp4';
-  const storagePath = `references/${safeFilename(userId, 'anonymous')}/${crypto.randomUUID()}-${filename}`;
-  const bytes = await file.arrayBuffer();
-  const url = await uploadToStorage(env, bytes, storagePath, contentType);
-
-  return json({
-    id: crypto.randomUUID(),
-    url,
-    filename,
-    fileSize: bytes.byteLength,
-    status: 'uploaded',
-  });
+  if (!res.ok) return json({ error: `Video download failed: ${res.status}` }, res.status === 404 ? 404 : 502);
+  const headers = { 'Content-Type': 'video/mp4', 'Access-Control-Allow-Origin': '*', 'Accept-Ranges': 'bytes' };
+  for (const h of ['content-length', 'content-range']) {
+    const v = res.headers.get(h);
+    if (v) headers[h] = v;
+  }
+  return new Response(res.body, { status: res.status === 206 ? 206 : 200, headers });
 }
 
-// ── Real AI script generation ────────────────────────────────────────
+// ── Ad scripts ───────────────────────────────────────────────────────
 function scriptSystemPrompt() {
   return `You are a senior short-form ad writer and video editor.
 Return only valid JSON. No markdown. No commentary.
@@ -360,8 +436,11 @@ Do not repeat the same caption idea. Every scene must add a new concrete point.`
 function scriptUserPrompt({ topic, language = 'en', clipCount = 6, durationSeconds }) {
   const count = Math.max(3, Math.min(8, Number(clipCount) || 6));
   const total = Number(durationSeconds) || count * 2.5;
+  const languageLine = !language || language === 'auto'
+    ? 'Language: write every line in the same language as the notes below.'
+    : `Language code: ${language}`;
   return `Create a ${count}-scene short ad script.
-Language code: ${language}
+${languageLine}
 Target total duration: ${total}s
 Product / idea / raw notes:
 ${topic}
@@ -406,632 +485,117 @@ function normalizeScriptPayload(payload, fallbackTopic, clipCount) {
   };
 }
 
-async function generateScriptWithOpenAI(env, input) {
-  const res = await fetch('https://api.openai.com/v1/responses', {
+// ── Azure OpenAI (chat) ──────────────────────────────────────────────
+// The app's planner (scene scripts, clip prompts, timeline edits) runs on the
+// same Azure resource as Sora, deployment AZURE_CHAT_DEPLOYMENT.
+const CHAT_MAX_INPUT_CHARS = 20000;
+const CHAT_MAX_TOKENS = 4000;
+
+async function azureChat(env, { system, user, maxTokens = 1200, json: wantsJson = false }) {
+  if (!env.AZURE_OPENAI_ENDPOINT || !env.AZURE_OPENAI_KEY) {
+    throw new Error('Azure chat is not configured on the server');
+  }
+  const base = String(env.AZURE_OPENAI_ENDPOINT).replace(/\/+$/, '');
+  const body = {
+    model: env.AZURE_CHAT_DEPLOYMENT || 'gpt-5-mini',
+    messages: [
+      { role: 'system', content: system },
+      { role: 'user', content: user },
+    ],
+    // GPT-5 models take max_completion_tokens and no temperature; minimal
+    // reasoning keeps the planner fast and leaves the budget for the answer.
+    max_completion_tokens: Math.min(CHAT_MAX_TOKENS, Math.max(256, maxTokens * 2)),
+    reasoning_effort: 'minimal',
+  };
+  if (wantsJson) body.response_format = { type: 'json_object' };
+
+  const res = await fetch(`${base}/openai/v1/chat/completions`, {
     method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${env.OPENAI_API_KEY}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: env.OPENAI_SCRIPT_MODEL || 'gpt-4.1-mini',
-      input: [
-        { role: 'system', content: scriptSystemPrompt() },
-        { role: 'user', content: scriptUserPrompt(input) },
-      ],
-      text: { format: { type: 'json_object' } },
-    }),
+    headers: { 'api-key': env.AZURE_OPENAI_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
   });
   const data = await safeJson(res);
-  if (!res.ok) throw new Error(data.error?.message || `OpenAI script failed: ${res.status}`);
-  const text = data.output_text || data.output?.flatMap((item) => item.content || []).map((c) => c.text || '').join('') || '';
-  return JSON.parse(extractJsonObject(text));
+  if (!res.ok) {
+    const err = new Error(data.error?.message || `Azure chat HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  const content = data.choices?.[0]?.message?.content || '';
+  if (!content) throw new Error('Azure chat returned no content');
+  return content;
 }
 
-async function generateScriptWithAnthropic(env, input) {
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'x-api-key': env.ANTHROPIC_API_KEY,
-      'anthropic-version': '2023-06-01',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: env.ANTHROPIC_SCRIPT_MODEL || 'claude-3-5-sonnet-latest',
-      max_tokens: 1800,
-      system: scriptSystemPrompt(),
-      messages: [{ role: 'user', content: scriptUserPrompt(input) }],
-    }),
-  });
-  const data = await safeJson(res);
-  if (!res.ok) throw new Error(data.error?.message || `Anthropic script failed: ${res.status}`);
-  const text = (data.content || []).map((part) => part.text || '').join('');
-  return JSON.parse(extractJsonObject(text));
+async function handleAIChat(request, env) {
+  const access = await requireUser(request, env);
+  if (access.response) return access.response;
+  if (!(await withinLimit(env.CHAT_LIMITER, access.uid))) return json({ error: 'Too many requests' }, 429);
+  const { system, user, maxTokens } = await request.json();
+  if (typeof system !== 'string' || typeof user !== 'string' || !user.trim()) {
+    return json({ error: 'system and user are required' }, 400);
+  }
+  if (system.length + user.length > CHAT_MAX_INPUT_CHARS) {
+    return json({ error: 'Request is too long' }, 413);
+  }
+  try {
+    const content = await azureChat(env, { system, user, maxTokens: Number(maxTokens) || 1200 });
+    return json({ content, model: env.AZURE_CHAT_DEPLOYMENT || 'gpt-5-mini' });
+  } catch (e) {
+    return json({ error: e.message }, e.status === 429 ? 429 : 502);
+  }
 }
 
 async function handleAIScript(request, env) {
   const input = await request.json();
   if (!input.topic) return json({ error: 'topic is required' }, 400);
+  const access = await requireUser(request, env);
+  if (access.response) return access.response;
+  if (!(await withinLimit(env.CHAT_LIMITER, access.uid))) return json({ error: 'Too many requests' }, 429);
 
-  let payload;
-  let provider;
-  if (env.OPENAI_API_KEY) {
-    provider = 'openai';
-    payload = await generateScriptWithOpenAI(env, input);
-  } else if (env.ANTHROPIC_API_KEY) {
-    provider = 'anthropic';
-    payload = await generateScriptWithAnthropic(env, input);
-  } else {
-    return json({ error: 'OPENAI_API_KEY or ANTHROPIC_API_KEY is required' }, 501);
-  }
-
-  return json({ success: true, provider, script: normalizeScriptPayload(payload, input.topic, input.clipCount) });
-}
-
-// Try multiple candidate base paths until one returns a non-405/404. fal.ai
-// queue path conventions vary per model, so we try the full submit path first,
-// then progressively shorter prefixes.
-function statusCandidates(modelId) {
-  const c = new Set();
-  c.add(modelId);
-  // Strip trailing /text-to-video or /image-to-video
-  c.add(modelId.replace(/\/(text-to-video|image-to-video)$/, ''));
-  // Strip /v{ver}/... onwards
-  c.add(modelId.replace(/\/v[\d.]+\/.*$/, ''));
-  // Strip everything after the second segment (e.g. fal-ai/seedance)
-  const parts = modelId.split('/');
-  if (parts.length >= 2) c.add(parts.slice(0, 2).join('/'));
-  return [...c];
-}
-
-async function falStatus(env, modelId, requestId) {
-  for (const basePath of statusCandidates(modelId)) {
-    const url = `https://queue.fal.run/${basePath}/requests/${requestId}/status`;
-    const res = await fetch(url, { headers: { 'Authorization': `Key ${env.FAL_KEY}` } });
-    if (res.ok) {
-      return await safeJson(res);
-    }
-    if (res.status !== 404 && res.status !== 405) {
-      // Real error — return the parsed body
-      const data = await safeJson(res);
-      console.error('[falStatus] non-ok', { url, httpStatus: res.status, body: JSON.stringify(data).slice(0, 300) });
-      return data;
-    }
-    // Otherwise (404/405), try the next candidate.
-  }
-  console.error('[falStatus] all candidates failed', { modelId, requestId, candidates: statusCandidates(modelId) });
-  return {};
-}
-
-async function falResult(env, modelId, requestId) {
-  for (const basePath of statusCandidates(modelId)) {
-    const url = `https://queue.fal.run/${basePath}/requests/${requestId}`;
-    const res = await fetch(url, { headers: { 'Authorization': `Key ${env.FAL_KEY}` } });
-    if (res.ok) return await safeJson(res);
-    if (res.status !== 404 && res.status !== 405) {
-      const data = await safeJson(res);
-      console.error('[falResult] non-ok', { url, httpStatus: res.status, body: JSON.stringify(data).slice(0, 300) });
-      return data;
-    }
-  }
-  console.error('[falResult] all candidates failed', { modelId, requestId });
-  return {};
-}
-
-// ── Rate limiting ────────────────────────────────────────────────────
-async function checkRateLimit(env, userId) {
-  const user = await getUser(env, userId);
-  const hasPaid = user && (user.is_subscribed || (user.credits || 0) > 10);
-  const limits = hasPaid ? RATE_LIMITS.paid : RATE_LIMITS.free;
-
-  const today = new Date().toISOString().slice(0, 10);
-
-  let rows = await supabase(env, 'GET', 'rate_limits', {
-    filter: `user_id=eq.${userId}`,
-    select: '*',
-  });
-
-  let record = rows?.[0];
-  if (!record) {
-    await supabase(env, 'POST', 'rate_limits', {
-      body: { user_id: userId, daily_count: 0, daily_date: today },
-      upsert: true,
+  try {
+    const text = await azureChat(env, {
+      system: scriptSystemPrompt(),
+      user: scriptUserPrompt(input),
+      maxTokens: 1800,
+      json: true,
     });
-    return { allowed: true, remaining: limits.dailyGenerations, limit: limits.dailyGenerations, tier: hasPaid ? 'paid' : 'free' };
+    const payload = JSON.parse(extractJsonObject(text));
+    return json({ success: true, provider: 'azure', script: normalizeScriptPayload(payload, input.topic, input.clipCount) });
+  } catch (e) {
+    return json({ error: e.message }, e.status === 429 ? 429 : 502);
   }
-
-  let dailyCount = record.daily_count || 0;
-  if (record.daily_date !== today) {
-    dailyCount = 0;
-    await supabase(env, 'PATCH', 'rate_limits', {
-      filter: `user_id=eq.${userId}`,
-      body: { daily_count: 0, daily_date: today },
-    });
-  }
-
-  if (dailyCount >= limits.dailyGenerations) {
-    return { allowed: false, reason: 'daily_limit', message: `Daily limit reached (${limits.dailyGenerations}/day)`, limit: limits.dailyGenerations, used: dailyCount };
-  }
-
-  if (record.last_generation_at) {
-    const elapsed = (Date.now() - new Date(record.last_generation_at).getTime()) / 1000;
-    if (elapsed < limits.cooldownSeconds) {
-      return { allowed: false, reason: 'cooldown', message: `Wait ${Math.ceil(limits.cooldownSeconds - elapsed)}s`, waitSeconds: Math.ceil(limits.cooldownSeconds - elapsed) };
-    }
-  }
-
-  return { allowed: true, remaining: limits.dailyGenerations - dailyCount - 1, limit: limits.dailyGenerations, tier: hasPaid ? 'paid' : 'free' };
-}
-
-async function recordGeneration(env, userId) {
-  const today = new Date().toISOString().slice(0, 10);
-  const rows = await supabase(env, 'GET', 'rate_limits', { filter: `user_id=eq.${userId}` });
-  if (rows?.[0]) {
-    const newCount = (rows[0].daily_date === today ? rows[0].daily_count : 0) + 1;
-    await supabase(env, 'PATCH', 'rate_limits', {
-      filter: `user_id=eq.${userId}`,
-      body: { daily_count: newCount, daily_date: today, last_generation_at: new Date().toISOString() },
-    });
-  } else {
-    await supabase(env, 'POST', 'rate_limits', {
-      body: { user_id: userId, daily_count: 1, daily_date: today, last_generation_at: new Date().toISOString() },
-      upsert: true,
-    });
-  }
-}
-
-// ── Route handlers ───────────────────────────────────────────────────
-async function handleAuth(request, env) {
-  const { externalId, email, firebaseUid, fcmToken, platform, displayName, avatarUrl } = await request.json();
-  if (!externalId) return json({ error: 'externalId required' }, 400);
-
-  // Check if user already exists by ID
-  let existing = await getUser(env, externalId);
-
-  // If not found by ID, check by email — merge accounts across platforms
-  if (!existing && email) {
-    const emailUser = await getUserByEmail(env, email);
-    if (emailUser) {
-      // Migrate old account: update the ID to Firebase UID, keep credits
-      await supabase(env, 'PATCH', 'app_users', {
-        filter: `id=eq.${emailUser.id}`,
-        body: {
-          id: externalId,
-          firebase_uid: firebaseUid || undefined,
-          fcm_token: fcmToken || undefined,
-          platform: platform || undefined,
-          display_name: displayName || emailUser.display_name,
-          avatar_url: avatarUrl || emailUser.avatar_url,
-        },
-      });
-      existing = { ...emailUser, id: externalId };
-    }
-  }
-
-  if (existing) {
-    // Update profile fields without overwriting credits
-    await upsertUser(env, {
-      id: externalId,
-      email: email || undefined,
-      firebase_uid: firebaseUid || undefined,
-      fcm_token: fcmToken || undefined,
-      platform: platform || undefined,
-      display_name: displayName || undefined,
-      avatar_url: avatarUrl || undefined,
-    });
-  } else {
-    // New user — give free credits
-    await upsertUser(env, {
-      id: externalId,
-      email: email || undefined,
-      firebase_uid: firebaseUid || undefined,
-      fcm_token: fcmToken || undefined,
-      platform: platform || undefined,
-      display_name: displayName || undefined,
-      avatar_url: avatarUrl || undefined,
-      credits: FREE_CREDITS,
-    });
-  }
-
-  return json({ ok: true, userId: externalId, credits: existing?.credits ?? FREE_CREDITS });
-}
-
-async function handleCreditsGet(request, env) {
-  const { userId, email } = await request.json();
-  if (!userId) return json({ error: 'userId required' }, 400);
-
-  let user = await getUser(env, userId);
-
-  // Fallback: find by email if not found by ID
-  if (!user && email) {
-    user = await getUserByEmail(env, email);
-    if (user && user.id !== userId) {
-      // Migrate old record to new Firebase UID
-      await supabase(env, 'PATCH', 'app_users', {
-        filter: `id=eq.${user.id}`,
-        body: { id: userId },
-      });
-      user.id = userId;
-    }
-  }
-
-  if (!user) {
-    await upsertUser(env, { id: userId, email: email || undefined, credits: FREE_CREDITS });
-    return json({ credits: FREE_CREDITS, isSubscribed: false });
-  }
-
-  // Fix users created without credits (e.g. old direct Supabase writes)
-  if (user.credits == null) {
-    await upsertUser(env, { id: userId, credits: FREE_CREDITS });
-    user.credits = FREE_CREDITS;
-  }
-
-  const rateInfo = await checkRateLimit(env, userId);
-  return json({
-    credits: user.is_subscribed ? -1 : user.credits,
-    isSubscribed: user.is_subscribed || false,
-    rateLimit: rateInfo,
-  });
-}
-
-async function handleCreditsAdd(request, env) {
-  const { userId, productId, amount } = await request.json();
-  if (!userId) return json({ error: 'userId required' }, 400);
-
-  let creditsToAdd = amount;
-  if (!creditsToAdd && productId) creditsToAdd = IAP_PRODUCTS[productId];
-  if (!creditsToAdd) return json({ error: 'productId or amount required' }, 400);
-
-  let user = await getUser(env, userId);
-  const currentCredits = user?.credits || 0;
-  const newCredits = currentCredits + creditsToAdd;
-
-  await upsertUser(env, { id: userId, credits: newCredits });
-  return json({ credits: newCredits, added: creditsToAdd });
-}
-
-async function handleCreditsCheck(request, env) {
-  const { userId, modelId, duration = 5 } = await request.json();
-  if (!userId) return json({ error: 'userId required' }, 400);
-
-  const user = await getUser(env, userId);
-  if (!user) return json({ allowed: true, credits: FREE_CREDITS, cost: 0 });
-  if (user.is_subscribed) return json({ allowed: true, credits: -1, cost: 0, isSubscribed: true });
-
-  const cost = calculateCost(modelId || DEFAULT_MODEL_ID, duration);
-  return json({ allowed: (user.credits || 0) >= cost, credits: user.credits || 0, cost });
-}
-
-async function handleCreditsDeduct(request, env) {
-  const { userId, amount, modelId, duration = 5 } = await request.json();
-  if (!userId) return json({ error: 'userId required' }, 400);
-
-  const cost = amount || calculateCost(modelId || DEFAULT_MODEL_ID, duration);
-  const user = await getUser(env, userId);
-
-  if (user?.is_subscribed) return json({ credits: -1, isSubscribed: true, deducted: 0 });
-  if (!user || (user.credits || 0) < cost) return json({ error: 'Insufficient credits', credits: user?.credits || 0, cost }, 402);
-
-  const newCredits = (user.credits || 0) - cost;
-  await supabase(env, 'PATCH', 'app_users', {
-    filter: `id=eq.${userId}`,
-    body: { credits: newCredits },
-  });
-
-  return json({ credits: newCredits, deducted: cost });
-}
-
-async function handlePromoRedeem(request, env) {
-  const { code, userEmail } = await request.json();
-  if (!code || !userEmail) {
-    return json({ error: 'code and userEmail are required' }, 400);
-  }
-  const codeKey = String(code).trim().toUpperCase();
-  const emailKey = String(userEmail).trim().toLowerCase();
-
-  // Look up the promo code.
-  const codeRows = await supabase(env, 'GET', 'promo_codes', {
-    filter: `code=eq.${codeKey}`,
-    select: '*',
-  });
-  const promo = codeRows?.[0];
-  if (!promo) return json({ error: 'Invalid code' }, 404);
-  if (!promo.active) return json({ error: 'Code is no longer active' }, 410);
-  if (promo.expires_at && new Date(promo.expires_at) < new Date()) {
-    return json({ error: 'Code has expired' }, 410);
-  }
-  if (promo.max_uses != null && promo.used_count >= promo.max_uses) {
-    return json({ error: 'Code is fully redeemed' }, 410);
-  }
-
-  // Already redeemed by this email?
-  const existing = await supabase(env, 'GET', 'promo_redemptions', {
-    filter: `code=eq.${codeKey}&user_email=eq.${emailKey}`,
-    select: 'id',
-  });
-  if (existing?.length > 0) {
-    return json({ error: 'You already redeemed this code' }, 409);
-  }
-
-  // Find or create the app_users row by email.
-  const userRows = await supabase(env, 'GET', 'app_users', {
-    filter: `email=eq.${emailKey}`,
-    select: '*',
-  });
-  let user = userRows?.[0];
-  if (!user) {
-    const created = await supabase(env, 'POST', 'app_users', {
-      body: { email: emailKey, credits: FREE_CREDITS, platform: 'web' },
-      upsert: true,
-    });
-    user = Array.isArray(created) ? created[0] : created;
-  }
-
-  const newCredits = (user?.credits || 0) + promo.credits;
-
-  // Apply: increment user credits, record redemption, bump used_count.
-  await supabase(env, 'PATCH', 'app_users', {
-    filter: `email=eq.${emailKey}`,
-    body: { credits: newCredits },
-  });
-  await supabase(env, 'POST', 'promo_redemptions', {
-    body: { code: codeKey, user_email: emailKey, credits_granted: promo.credits },
-  });
-  await supabase(env, 'PATCH', 'promo_codes', {
-    filter: `code=eq.${codeKey}`,
-    body: { used_count: (promo.used_count || 0) + 1 },
-  });
-
-  return json({ ok: true, creditsGranted: promo.credits, totalCredits: newCredits });
-}
-
-async function handleCreateGenerate(request, env) {
-  const { modelId, prompt, imageUrl, duration = 5, userId, userEmail } = await request.json();
-  if (!prompt) return json({ error: 'prompt is required' }, 400);
-
-  // Rate limit
-  if (userId) {
-    const rateCheck = await checkRateLimit(env, userId);
-    if (!rateCheck.allowed) return json(rateCheck, 429);
-  }
-
-  // Credit check + deduct.
-  // SOURCE OF TRUTH: a single app_users row keyed by email (lowercased).
-  // If no row exists yet for this email, create one with FREE_CREDITS.
-  if (userEmail) {
-    const emailKey = String(userEmail).trim().toLowerCase();
-    let rows = (await supabase(env, 'GET', 'app_users', {
-      filter: `email=eq.${emailKey}`,
-      select: '*',
-    })) || [];
-
-    let user = rows[0];
-    if (!user) {
-      // Create the row.
-      const created = await supabase(env, 'POST', 'app_users', {
-        body: { id: userId, email: emailKey, credits: FREE_CREDITS, platform: 'web' },
-        upsert: true,
-      });
-      user = Array.isArray(created) ? created[0] : created;
-      console.log('[credits] created new app_users row', { email: emailKey, credits: FREE_CREDITS });
-    }
-
-    console.log('[credits] lookup', {
-      email: emailKey,
-      rowId: user?.id,
-      credits: user?.credits,
-      isSubscribed: user?.is_subscribed,
-      duplicateRows: rows.length,
-    });
-
-    if (user && !user.is_subscribed) {
-      const cost = calculateCost(modelId || DEFAULT_MODEL_ID, duration);
-      const available = user.credits || 0;
-      console.log('[credits] check', { cost, available, modelId, duration });
-      if (available < cost) {
-        return json({ error: 'Insufficient credits', credits: available, cost }, 402);
-      }
-      await supabase(env, 'PATCH', 'app_users', {
-        filter: `email=eq.${emailKey}`,
-        body: { credits: available - cost },
-      });
-    }
-  } else {
-    console.warn('[credits] no userEmail in request — skipping credit check');
-  }
-
-  // Pick model + build input
-  const hasImage = !!imageUrl;
-  let selectedModel = modelId && MODEL_CONFIGS[modelId] ? modelId : DEFAULT_MODEL_ID;
-  const config = MODEL_CONFIGS[selectedModel] || DEFAULT_MODEL_CONFIG;
-  let input;
-  let falModelId;
-
-  if (hasImage) {
-    input = config.i2v(prompt, imageUrl, duration);
-    falModelId = config.i2vFal || config.t2vFal;
-  } else {
-    input = config.t2v(prompt, duration);
-    falModelId = config.t2vFal;
-  }
-
-  // Submit to fal.ai queue
-  const falResponse = await falSubmit(env, falModelId, input);
-
-  if (falResponse.detail || falResponse.error) {
-    return json({ error: falResponse.detail || falResponse.error }, 500);
-  }
-
-  const id = crypto.randomUUID();
-
-  // Save to Supabase
-  await supabase(env, 'POST', 'ai_generations', {
-    body: {
-      id,
-      user_id: userId || null,
-      model_id: selectedModel,
-      fal_model_id: falModelId,
-      fal_request_id: falResponse.request_id,
-      mode: hasImage ? 'image-to-video' : 'text-to-video',
-      prompt,
-      image_url: imageUrl || null,
-      duration,
-      status: 'processing',
-    },
-    upsert: true,
-  });
-
-  if (userId) await recordGeneration(env, userId);
-
-  return json({ success: true, id, mode: hasImage ? 'image-to-video' : 'text-to-video', model: selectedModel, status: 'processing' });
-}
-
-async function handleCreateStatus(id, env) {
-  const rows = await supabase(env, 'GET', 'ai_generations', {
-    filter: `id=eq.${id}`,
-    select: '*',
-  });
-
-  if (!rows?.length) return json({ error: 'Not found' }, 404);
-  const gen = rows[0];
-
-  // Poll fal.ai if still processing
-  if (gen.status !== 'succeeded' && gen.status !== 'failed') {
-    const status = await falStatus(env, gen.fal_model_id, gen.fal_request_id);
-
-    if (status.status === 'COMPLETED') {
-      const result = await falResult(env, gen.fal_model_id, gen.fal_request_id);
-      // Different fal models return result in different shapes — try them all.
-      let outputUrl =
-        result?.video?.url ||
-        result?.output?.url ||
-        result?.videos?.[0]?.url ||
-        result?.video_url ||
-        result?.output_url ||
-        result?.url ||
-        (Array.isArray(result?.output) ? result.output[0] : null) ||
-        null;
-
-      // Extract thumbnail from fal result — models return it under different keys.
-      let thumbnailUrl =
-        result?.thumbnail?.url ||
-        result?.thumbnail_url ||
-        result?.thumbnails?.[0]?.url ||
-        result?.video?.thumbnail_url ||
-        result?.poster_url ||
-        null;
-
-      if (!outputUrl) {
-        console.error('[handleCreateStatus] COMPLETED but no outputUrl. Result:', JSON.stringify(result).slice(0, 500));
-      }
-
-      // ── Persist to Supabase Storage so URLs never expire ────────────
-      if (outputUrl) {
-        try {
-          const permanent = await copyToStorage(env, outputUrl, `videos/${id}.mp4`, 'video/mp4');
-          if (permanent) {
-            console.log('[persist] video saved:', permanent);
-            outputUrl = permanent;
-          }
-        } catch (e) {
-          console.error('[persist] video copy failed:', e.message);
-          // Keep the fal URL as fallback.
-        }
-      }
-      if (thumbnailUrl) {
-        try {
-          const permanent = await copyToStorage(env, thumbnailUrl, `thumbnails/${id}.jpg`, 'image/jpeg');
-          if (permanent) {
-            console.log('[persist] thumbnail saved:', permanent);
-            thumbnailUrl = permanent;
-          }
-        } catch (e) {
-          console.error('[persist] thumbnail copy failed:', e.message);
-        }
-      }
-      // If no thumbnail from fal, generate one from the video via ffmpeg?
-      // Not possible in CF Worker — the frontend fallback (<video preload=metadata>)
-      // handles it, and the video URL is now permanent so it won't die.
-
-      await supabase(env, 'PATCH', 'ai_generations', {
-        filter: `id=eq.${id}`,
-        body: { status: 'succeeded', output_url: outputUrl, thumbnail_url: thumbnailUrl, completed_at: new Date().toISOString() },
-      });
-      gen.status = 'succeeded';
-      gen.output_url = outputUrl;
-      gen.thumbnail_url = thumbnailUrl;
-    } else if (status.status === 'FAILED') {
-      await supabase(env, 'PATCH', 'ai_generations', {
-        filter: `id=eq.${id}`,
-        body: { status: 'failed', error: status.error || 'Generation failed', completed_at: new Date().toISOString() },
-      });
-      gen.status = 'failed';
-      gen.error = status.error;
-    }
-    // else still IN_QUEUE or IN_PROGRESS — return current status
-  }
-
-  return json({
-    id: gen.id,
-    status: gen.status,
-    mode: gen.mode,
-    model: gen.model_id,
-    prompt: gen.prompt,
-    outputUrl: gen.output_url,
-    thumbnailUrl: gen.thumbnail_url || null,
-    error: gen.error,
-    duration: gen.duration,
-    createdAt: gen.created_at,
-    completedAt: gen.completed_at,
-  });
 }
 
 // ── Router ───────────────────────────────────────────────────────────
-function json(data, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
-  });
-}
-
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    // CORS preflight
     if (request.method === 'OPTIONS') {
       return new Response(null, {
         headers: {
           'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+          'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
           'Access-Control-Allow-Headers': 'Content-Type, Authorization',
         },
       });
     }
 
     try {
-      // Health
       if (path === '/health') return json({ status: 'ok', time: new Date().toISOString() });
+      if (path === '/api/auth/token' && request.method === 'POST') return json({ ok: true });
+      if (path === '/api/credits' && request.method === 'GET') return handleCredits(request, env);
+      if (path === '/api/account/delete' && request.method === 'POST') return handleAccountDelete(request, env);
 
-      // Auth
-      if (path === '/api/auth/token' && request.method === 'POST') return handleAuth(request, env);
-
-      // Credits
-      if (path === '/api/credits/get' && request.method === 'POST') return handleCreditsGet(request, env);
-      if (path === '/api/credits/add' && request.method === 'POST') return handleCreditsAdd(request, env);
-      if (path === '/api/credits/check' && request.method === 'POST') return handleCreditsCheck(request, env);
-      if (path === '/api/credits/deduct' && request.method === 'POST') return handleCreditsDeduct(request, env);
-      if (path === '/api/promo/redeem' && request.method === 'POST') return handlePromoRedeem(request, env);
-
-      // AI Generation (fal.ai proxy)
-      if (path === '/api/uploads/image' && request.method === 'POST') return handleUploadImage(request, env);
-      if (path === '/api/uploads/video' && request.method === 'POST') return handleUploadVideo(request, env);
       if (path === '/api/ai/script' && request.method === 'POST') return handleAIScript(request, env);
+      if (path === '/api/ai/chat' && request.method === 'POST') return handleAIChat(request, env);
+
       if (path === '/api/create/generate' && request.method === 'POST') return handleCreateGenerate(request, env);
       if (path.startsWith('/api/create/status/') && request.method === 'GET') {
-        const id = path.split('/').pop();
-        return handleCreateStatus(id, env);
+        return handleCreateStatus(decodeURIComponent(path.split('/').pop()), env, url.origin);
+      }
+      if (path.startsWith('/api/create/video/') && request.method === 'GET') {
+        return handleCreateVideo(decodeURIComponent(path.split('/').pop()), env, request);
       }
 
       return json({ error: 'Not found' }, 404);

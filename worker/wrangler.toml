@@ -2,10 +2,35 @@ name = "creatorai-api"
 main = "src/index.js"
 compatibility_date = "2024-12-01"
 
-[vars]
-SUPABASE_URL = "https://xxcllmzflnwzqiaslyou.supabase.co"
+# Home screen templates and their preview loops (GET /templates.json, /templates/*.mp4).
+[assets]
+directory = "./public"
 
-# Secrets (set via: npx wrangler secret put FAL_KEY)
-# FAL_KEY
-# SUPABASE_ANON_KEY
-# SUPABASE_SERVICE_KEY
+[vars]
+AZURE_OPENAI_ENDPOINT = "https://theholylabs-8120-resource.openai.azure.com"
+AZURE_CHAT_DEPLOYMENT = "gpt-5-mini"
+FIREBASE_PROJECT_ID = "ai-editor-5101c"
+REVENUECAT_PROJECT_ID = "proj4bc8e548"
+# Explainer renderer (../renderer) on Azure Container Apps, and where it stores videos.
+RENDER_URL = "https://motioncut-renderer.purplemeadow-9f8cb698.eastus2.azurecontainerapps.io"
+BLOB_CONTAINER_URL = "https://motioncutvidaa15c8.blob.core.windows.net/videos"
+
+# Per-user rate limits (keyed by Firebase uid). SORA_LIMITER now limits explainer videos.
+[[ratelimits]]
+name = "SORA_LIMITER"
+namespace_id = "1001"
+simple = { limit = 8, period = 60 }
+
+[[ratelimits]]
+name = "CHAT_LIMITER"
+namespace_id = "1002"
+simple = { limit = 30, period = 60 }
+
+# Secrets (set with: npx wrangler secret put <NAME>)
+#   AZURE_OPENAI_KEY       Azure AI Foundry key (chat)
+#   RENDER_SECRET          Shared secret for POST /render on the renderer
+#   BLOB_SAS               SAS token for the videos container (read, list, delete; expires 2031-12-31)
+#   FAL_KEY                unused (fal.ai, no credits)
+#   REVENUECAT_SECRET_KEY  RevenueCat v2 secret key (credits)
+#   GCS_SERVICE_ACCOUNT    Service account JSON for Firebase Storage backups
+#   SUPABASE_ANON_KEY, SUPABASE_SERVICE_KEY  unused leftovers from the old worker

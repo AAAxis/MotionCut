@@ -1,0 +1,19 @@
+{
+  "name": "motioncut-renderer",
+  "private": true,
+  "type": "module",
+  "description": "Renders MotionCut explainer videos from a scene plan with Remotion. Runs on Azure Container Apps.",
+  "scripts": {
+    "bundle": "node server/bundle.mjs",
+    "start": "node server/server.mjs",
+    "studio": "remotion studio src/index.jsx"
+  },
+  "dependencies": {
+    "@remotion/bundler": "4.0.544",
+    "@remotion/cli": "4.0.544",
+    "@remotion/renderer": "4.0.544",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "remotion": "4.0.544"
+  }
+}

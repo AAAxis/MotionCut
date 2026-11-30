@@ -135,3 +135,11 @@ skills-lock.json
 *.tmp
 *.bak
 *.orig
+
+# Wrangler local state
+worker/.wrangler/
+
+# Renderer build output and local test renders
+renderer/node_modules/
+renderer/build/
+renderer/out/
