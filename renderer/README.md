@@ -40,12 +40,14 @@ replica renders one job at a time and queues the rest.
 ## Deploy a new version
 
 ```bash
-az acr build -r motioncutacraa15c8 -t renderer:v4 --platform linux/amd64 renderer
-az containerapp update -g motioncut-rg -n motioncut-renderer --image motioncutacraa15c8.azurecr.io/renderer:v4
+az acr build -r motioncutacraa15c8 -t renderer:v7 --platform linux/amd64 renderer
+az containerapp update -g motioncut-rg -n motioncut-renderer --image motioncutacraa15c8.azurecr.io/renderer:v7
 ```
 
-A revision change stops the old replica; renders running on it get up to 600 s to
-finish, queued ones are marked failed (the worker refunds them).
+A revision change (or scale-in) sends SIGTERM to the old replica. It hands its
+running and queued jobs to the new revision through the public URL (running ones
+restart from scratch, since Remotion stops its browser on SIGTERM); a job nobody
+accepts is marked failed and the worker refunds it.
 
 ## Local development
 
