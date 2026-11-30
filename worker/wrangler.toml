@@ -2,10 +2,31 @@ name = "creatorai-api"
 main = "src/index.js"
 compatibility_date = "2024-12-01"
 
-[vars]
-SUPABASE_URL = "https://xxcllmzflnwzqiaslyou.supabase.co"
+# Home screen templates and their preview loops (GET /templates.json, /templates/*.mp4).
+[assets]
+directory = "./public"
 
-# Secrets (set via: npx wrangler secret put FAL_KEY)
-# FAL_KEY
-# SUPABASE_ANON_KEY
-# SUPABASE_SERVICE_KEY
+[vars]
+AZURE_OPENAI_ENDPOINT = "https://theholylabs-8120-resource.openai.azure.com"
+AZURE_CHAT_DEPLOYMENT = "gpt-5-mini"
+AZURE_SORA_DEPLOYMENT = "sora-2"
+FIREBASE_PROJECT_ID = "ai-editor-5101c"
+REVENUECAT_PROJECT_ID = "proj4bc8e548"
+
+# Per-user rate limits (keyed by Firebase uid).
+[[ratelimits]]
+name = "SORA_LIMITER"
+namespace_id = "1001"
+simple = { limit = 8, period = 60 }
+
+[[ratelimits]]
+name = "CHAT_LIMITER"
+namespace_id = "1002"
+simple = { limit = 30, period = 60 }
+
+# Secrets (set with: npx wrangler secret put <NAME>)
+#   AZURE_OPENAI_KEY       Azure AI Foundry key (chat)
+#   FAL_KEY                fal.ai key (video)
+#   REVENUECAT_SECRET_KEY  RevenueCat v2 secret key (credits)
+#   GCS_SERVICE_ACCOUNT    Service account JSON for Firebase Storage backups
+#   SUPABASE_ANON_KEY, SUPABASE_SERVICE_KEY  unused leftovers from the old worker
