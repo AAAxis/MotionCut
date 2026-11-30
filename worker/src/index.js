@@ -1,13 +1,16 @@
 /**
  * CreatorAI Cloudflare Worker
  *
- * Everything runs on our Azure AI Foundry resource; there is no database.
- *   Sora 2     — video generation. The job id is the Azure video id, so status
- *                and download go straight to Azure.
+ * AI runs on our Azure AI Foundry resource; there is no database.
+ *   Explainers — video generation. Azure retired Sora 2 on 2026-11-02 and has
+ *                no other video model, so each clip is an animated explainer
+ *                rendered by motioncut-renderer (../renderer, Azure Container
+ *                Apps): GPT plans the scenes, Azure TTS narrates, Remotion
+ *                renders. Results live in Azure Blob Storage for 30 days.
  *   GPT-5 mini — the app's planner (scene scripts, clip prompts, timeline edits).
  *
  * Routes:
- *   POST /api/create/generate    — Start a Sora 2 clip
+ *   POST /api/create/generate    — Start a clip (any modelId; old apps send openai/sora-2)
  *   GET  /api/create/status/:id  — Poll a clip
  *   GET  /api/create/video/:id   — Download a finished clip (MP4)
  *   POST /api/ai/script          — Ad scene script (JSON)
@@ -20,20 +23,18 @@
  * Access: generate, chat and script need a Firebase ID token (Authorization:
  * Bearer) from project FIREBASE_PROJECT_ID.
  * Credits: RevenueCat in-app currency CREDIT_CODE, 1 credit = 1 second of
- * Sora video. Generate deducts the cost up front (idempotent) and refunds when
- * Sora refuses the job or the job fails. Pro and credit packs grant credits in
- * RevenueCat (product grants), so there is no database here.
- * Status and video downloads are open: their ids are unguessable Azure ids and
- * cost nothing to read. Per-user rate limits: SORA_LIMITER, CHAT_LIMITER.
+ * video. Generate deducts the cost up front (idempotent) and refunds when the
+ * renderer refuses the job, the job fails or it times out. Pro and credit
+ * packs grant credits in RevenueCat (product grants), so there is no database.
+ * Status and video downloads are open: their ids are unguessable and cost
+ * nothing to read. Per-user rate limits: SORA_LIMITER (videos), CHAT_LIMITER.
  *
  *   GET  /api/credits             — Signed-in user's credit balance
- *   POST /api/account/delete      — Delete the signed-in user's RevenueCat record
- *                                   and video backups
+ *   POST /api/account/delete      — Delete the signed-in user's RevenueCat record,
+ *                                   rendered videos and old Sora backups
  *
- * Backups: each finished clip is copied to Firebase Storage at
- * backups/<uid>/<video id>.mp4 (service account GCS_SERVICE_ACCOUNT). A bucket
- * lifecycle rule deletes them after 30 days. Azure drops videos after a day,
- * so a later download is served from the backup.
+ * Old Sora clips: until early December 2026 their 30-day backups in Firebase
+ * Storage (backups/<uid>/<video id>.mp4, GCS_SERVICE_ACCOUNT) still download.
  */
 
 async function safeJson(res) {
@@ -164,7 +165,7 @@ async function handleCredits(request, env) {
   }
 }
 
-// Deletes the RevenueCat customer and the video backups of the signed-in user
+// Deletes the RevenueCat customer, rendered videos and old Sora backups of the signed-in user
 // (the app has just deleted the Firebase account; its token is still valid).
 async function handleAccountDelete(request, env) {
   const access = await requireUser(request, env);
@@ -174,9 +175,11 @@ async function handleAccountDelete(request, env) {
     headers: { Authorization: `Bearer ${env.REVENUECAT_SECRET_KEY}` },
   });
   console.log('[account] delete RevenueCat customer', { status: res.status });
-  const backups = await deleteBackups(env, access.uid)
-    .catch((e) => { console.error('[backup] delete failed', e.message); return -1; });
-  console.log('[account] deleted backups', { count: backups });
+  const [backups, videos] = await Promise.all([
+    deleteBackups(env, access.uid).catch((e) => { console.error('[backup] delete failed', e.message); return -1; }),
+    deleteRenderedVideos(env, access.uid).catch((e) => { console.error('[videos] delete failed', e.message); return -1; }),
+  ]);
+  console.log('[account] deleted backups and videos', { backups, videos });
   return json({ ok: res.ok || res.status === 404 });
 }
 
@@ -221,26 +224,6 @@ function backupObjectUrl(uid, videoId, suffix = '') {
   return `https://storage.googleapis.com/storage/v1/b/${BACKUP_BUCKET}/o/${name}${suffix}`;
 }
 
-// Copies a finished clip from Azure to Firebase Storage, once.
-async function backupVideo(env, uid, videoId) {
-  if (!env.GCS_SERVICE_ACCOUNT) return;
-  const token = await gcsAccessToken(env);
-  const exists = await fetch(backupObjectUrl(uid, videoId), { headers: { Authorization: `Bearer ${token}` } });
-  if (exists.ok) return;
-  const video = await fetch(azureVideosUrl(env, `/${videoId}/content`), {
-    headers: { 'api-key': env.AZURE_OPENAI_KEY },
-  });
-  if (!video.ok) throw new Error(`Azure content HTTP ${video.status}`);
-  const name = encodeURIComponent(`backups/${uid}/${videoId}.mp4`);
-  // ifGenerationMatch=0: a second poll racing this one can't write it twice.
-  const res = await fetch(`https://storage.googleapis.com/upload/storage/v1/b/${BACKUP_BUCKET}/o?uploadType=media&ifGenerationMatch=0&name=${name}`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'video/mp4' },
-    body: await video.arrayBuffer(),
-  });
-  console.log('[backup] saved', { videoId, status: res.status });
-}
-
 async function deleteBackups(env, uid) {
   if (!env.GCS_SERVICE_ACCOUNT) return 0;
   const token = await gcsAccessToken(env);
@@ -256,37 +239,58 @@ async function deleteBackups(env, uid) {
   return items.length;
 }
 
-// ── Azure OpenAI (Sora 2) ────────────────────────────────────────────
-const SORA_MODEL_ID = 'openai/sora-2';
-const SORA_VIDEO_ID = /^video_[A-Za-z0-9]+$/;
-
-function isSoraModel(modelId) {
-  return modelId === SORA_MODEL_ID || modelId === 'sora-2';
+// ── Azure Blob Storage (rendered videos) ─────────────────────────────
+// The renderer writes videos/<uid>/<job id>.mp4 and .json (status). The worker
+// reads them with BLOB_SAS (read/list/delete). A lifecycle rule on the storage
+// account deletes them after 30 days.
+function blobUrl(env, name, query = '') {
+  const base = String(env.BLOB_CONTAINER_URL || '').replace(/\/+$/, '');
+  const sas = String(env.BLOB_SAS || '').replace(/^\?/, '');
+  const path = name ? `/${name.split('/').map(encodeURIComponent).join('/')}` : '';
+  return `${base}${path}?${query ? `${query}&` : ''}${sas}`;
 }
 
-function soraSeconds(duration) {
-  if (duration <= 4) return '4';
-  if (duration <= 8) return '8';
-  return '12';
+async function readJobStatus(env, uid, jobId) {
+  const res = await fetch(blobUrl(env, `videos/${uid}/${jobId}.json`), { headers: { 'x-ms-version': '2023-11-03' } });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`Blob status HTTP ${res.status}`);
+  // Blob Storage may prefix JSON with a byte-order mark.
+  return JSON.parse((await res.text()).replace(/^﻿/, ''));
 }
 
-function azureVideosUrl(env, suffix = '') {
-  const base = String(env.AZURE_OPENAI_ENDPOINT || '').replace(/\/+$/, '');
-  return `${base}/openai/v1/videos${suffix}`;
+async function deleteRenderedVideos(env, uid) {
+  if (!env.BLOB_CONTAINER_URL || !env.BLOB_SAS) return 0;
+  const list = await fetch(blobUrl(env, '', `restype=container&comp=list&prefix=${encodeURIComponent(`videos/${uid}/`)}`), {
+    headers: { 'x-ms-version': '2023-11-03' },
+  });
+  if (!list.ok) throw new Error(`Blob list HTTP ${list.status}`);
+  const names = [...(await list.text()).matchAll(/<Name>([^<]+)<\/Name>/g)].map((m) => m[1]);
+  await Promise.all(names.map((name) => fetch(blobUrl(env, name), { method: 'DELETE', headers: { 'x-ms-version': '2023-11-03' } })));
+  return names.length;
 }
 
-function mapSoraStatus(status) {
-  if (status === 'completed') return 'succeeded';
-  if (status === 'failed' || status === 'cancelled') return 'failed';
-  return 'processing';
+// ── Explainer videos (renderer on Azure Container Apps) ──────────────
+// Azure retired Sora 2 (2026-11-02) and has no other video model, so clips are
+// now animated explainers: the renderer plans scenes with Azure GPT, narrates
+// them with Azure TTS and renders the MP4 with Remotion. Shipped app versions
+// still send modelId "openai/sora-2"; every model id renders an explainer.
+const EXPLAINER_MODEL_ID = 'motioncut/explainer';
+const EXPLAINER_JOB_ID = /^ex_[a-f0-9]{32}$/;
+const LEGACY_SORA_ID = /^video_[A-Za-z0-9]+$/; // jobs from before 2026-11-02
+const STALE_MS = { queued: 15 * 60_000, planning: 8 * 60_000, rendering: 8 * 60_000 };
+
+// The app asks for 4, 8 or 12 s (the old Sora lengths); keep them.
+function clipSeconds(duration) {
+  if (duration <= 4) return 4;
+  if (duration <= 8) return 8;
+  return 12;
 }
 
 async function handleCreateGenerate(request, env) {
-  const { modelId, prompt, duration = 8 } = await request.json();
-  if (!prompt) return json({ error: 'prompt is required' }, 400);
-  if (!isSoraModel(modelId)) return json({ error: 'Only Sora 2 is supported' }, 400);
-  if (!env.AZURE_OPENAI_ENDPOINT || !env.AZURE_OPENAI_KEY) {
-    return json({ error: 'Sora is not configured on the server' }, 501);
+  const { prompt, duration = 8 } = await request.json();
+  if (!prompt || !String(prompt).trim()) return json({ error: 'prompt is required' }, 400);
+  if (!env.RENDER_URL || !env.RENDER_SECRET || !env.BLOB_CONTAINER_URL || !env.BLOB_SAS) {
+    return json({ error: 'Video rendering is not configured on the server' }, 501);
   }
 
   const access = await requireUser(request, env);
@@ -295,12 +299,12 @@ async function handleCreateGenerate(request, env) {
     return json({ error: 'Too many videos at once. Try again in a minute.' }, 429);
   }
 
-  // 1 credit per second of video, taken before Sora starts.
-  const seconds = soraSeconds(Number(duration) || 8);
-  const cost = Number(seconds);
-  const chargeId = crypto.randomUUID();
+  // 1 credit per second of video, taken before rendering starts.
+  const seconds = clipSeconds(Number(duration) || 8);
+  const cost = seconds;
+  const jobId = `ex_${crypto.randomUUID().replace(/-/g, '')}`;
   try {
-    const charged = await adjustCredits(env, access.uid, -cost, `charge-${chargeId}`);
+    const charged = await adjustCredits(env, access.uid, -cost, `charge-${jobId}`);
     if (charged === 'insufficient') {
       const balance = await creditBalance(env, access.uid).catch(() => 0);
       return json({ error: `Not enough credits: this video needs ${cost}, you have ${balance}.`, code: 'insufficient_credits', cost, credits: balance }, 402);
@@ -309,88 +313,111 @@ async function handleCreateGenerate(request, env) {
     console.error('[credits] charge failed', e.message);
     return json({ error: 'Could not check your credits. Try again.', code: 'credits_unavailable' }, 503);
   }
-  const refund = () => adjustCredits(env, access.uid, cost, `refund-${chargeId}`)
+  const refund = () => adjustCredits(env, access.uid, cost, `refund-${jobId}`)
     .catch((e) => console.error('[credits] refund failed', e.message));
 
-  const res = await fetch(azureVideosUrl(env), {
-    method: 'POST',
-    headers: { 'api-key': env.AZURE_OPENAI_KEY, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model: env.AZURE_SORA_DEPLOYMENT || 'sora-2',
-      prompt: String(prompt).slice(0, 4000),
-      seconds,
-      size: '720x1280',
-    }),
-  });
-  const data = await safeJson(res);
-  console.log('[sora] submit', { httpStatus: res.status, id: data.id, status: data.status });
-  if (!res.ok || !data.id) {
+  let res;
+  let data = {};
+  try {
+    // A cold renderer replica takes ~10-20 s to start.
+    res = await fetch(`${String(env.RENDER_URL).replace(/\/+$/, '')}/render`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${env.RENDER_SECRET}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jobId, uid: access.uid, prompt: String(prompt).slice(0, 4000), seconds, cost }),
+      signal: AbortSignal.timeout(45_000),
+    });
+    data = await safeJson(res);
+  } catch (e) {
+    console.error('[render] submit failed', e.message);
+  }
+  console.log('[render] submit', { httpStatus: res?.status, jobId, seconds });
+  if (!res || res.status !== 202) {
     await refund();
-    return json({ error: data.error?.message || `Sora HTTP ${res.status}` }, res.status === 429 ? 429 : 502);
+    return json({ error: data.error ? `Renderer: ${data.error}` : 'Video service is busy. Try again.' }, 502);
   }
   // The job id carries the payer so a failed job can be refunded once.
-  return json({ success: true, id: `${data.id}~${access.uid}`, mode: 'text-to-video', model: SORA_MODEL_ID, status: 'processing', cost });
+  return json({ success: true, id: `${jobId}~${access.uid}`, mode: 'text-to-video', model: EXPLAINER_MODEL_ID, status: 'processing', cost });
 }
 
-// Job ids are "<azure video id>~<firebase uid>" (older ids are just the video id).
+// Job ids are "<job id>~<firebase uid>" (pre-2026-11 Sora ids may lack the uid).
 function parseJobId(id) {
   const [videoId, uid] = String(id).split('~');
   return { videoId, uid: uid && /^[A-Za-z0-9]{6,128}$/.test(uid) ? uid : null };
 }
 
-async function handleCreateStatus(id, env, origin, ctx) {
+async function handleCreateStatus(id, env, origin) {
   const { videoId, uid } = parseJobId(id);
-  if (!SORA_VIDEO_ID.test(videoId)) return json({ error: 'Not found' }, 404);
-  const res = await fetch(azureVideosUrl(env, `/${videoId}`), {
-    headers: { 'api-key': env.AZURE_OPENAI_KEY },
-  });
-  const data = await safeJson(res);
-  if (res.status === 404) return json({ error: 'Not found' }, 404);
-  if (!res.ok) {
-    // Transient Azure error: keep the app polling rather than failing the clip.
-    console.error('[sora] status non-ok', { httpStatus: res.status, body: JSON.stringify(data).slice(0, 300) });
-    return json({ id, status: 'processing', mode: 'text-to-video', model: SORA_MODEL_ID });
+  const base = { id, mode: 'text-to-video', model: EXPLAINER_MODEL_ID };
+  const videoUrl = `${origin}/api/create/video/${encodeURIComponent(id)}`;
+
+  if (LEGACY_SORA_ID.test(videoId)) {
+    // Azure has deleted Sora jobs; only the 30-day backup can still answer.
+    const backedUp = uid && env.GCS_SERVICE_ACCOUNT && await gcsAccessToken(env)
+      .then((token) => fetch(backupObjectUrl(uid, videoId), { headers: { Authorization: `Bearer ${token}` } }))
+      .then((r) => r.ok).catch(() => false);
+    return json(backedUp
+      ? { ...base, status: 'succeeded', outputUrl: videoUrl, error: null, progress: 100 }
+      : { ...base, status: 'failed', outputUrl: null, error: 'This video is no longer available', progress: 0 });
   }
-  const status = mapSoraStatus(data.status);
-  if (status === 'failed' && uid) {
+  if (!EXPLAINER_JOB_ID.test(videoId) || !uid) return json({ error: 'Not found' }, 404);
+
+  let job;
+  try {
+    job = await readJobStatus(env, uid, videoId);
+  } catch (e) {
+    // Transient storage error: keep the app polling rather than failing the clip.
+    console.error('[render] status read failed', e.message);
+    return json({ ...base, status: 'processing', outputUrl: null, error: null, progress: 0 });
+  }
+  if (!job) return json({ error: 'Not found' }, 404);
+
+  let status = job.status === 'succeeded' ? 'succeeded' : job.status === 'failed' ? 'failed' : 'processing';
+  let error = job.error || null;
+  // A renderer replica that died mid-job never writes "failed": time it out.
+  const age = Date.now() - Date.parse(job.updatedAt || job.createdAt || 0);
+  if (status === 'processing' && age > (STALE_MS[job.status] || STALE_MS.rendering)) {
+    console.error('[render] job timed out', { videoId, status: job.status, age });
+    status = 'failed';
+    error = 'Rendering timed out. Your credits were returned.';
+  }
+  if (status === 'failed') {
     // Give the credits back once; the key makes repeat polls a no-op.
-    await adjustCredits(env, uid, Number(data.seconds) || 0, `refund-${videoId}`)
+    await adjustCredits(env, uid, Number(job.cost) || 0, `refund-${videoId}`)
       .catch((e) => console.error('[credits] refund failed', e.message));
   }
-  if (status === 'succeeded' && uid) {
-    ctx.waitUntil(backupVideo(env, uid, videoId).catch((e) => console.error('[backup] failed', e.message)));
-  }
   return json({
-    id,
+    ...base,
     status,
-    mode: 'text-to-video',
-    model: SORA_MODEL_ID,
-    outputUrl: status === 'succeeded' ? `${origin}/api/create/video/${encodeURIComponent(id)}` : null,
-    error: status === 'failed' ? (data.error?.message || 'Generation failed') : null,
-    progress: Number(data.progress) || 0,
-    duration: Number(data.seconds) || null,
+    outputUrl: status === 'succeeded' ? videoUrl : null,
+    error: status === 'failed' ? (error || 'Generation failed') : null,
+    progress: Number(job.progress) || 0,
+    duration: Number(job.seconds) || null,
   });
 }
 
-// Azure serves the MP4 only behind the api-key, so the app downloads it
-// through the worker. The app saves the clip on the device straight away;
-// once Azure has dropped it, the 30-day backup answers instead.
-async function handleCreateVideo(id, env) {
+// Streams a finished clip. Explainers come from Blob Storage; pre-November
+// Sora clips only from their 30-day Firebase Storage backup.
+async function handleCreateVideo(id, env, request) {
   const { videoId, uid } = parseJobId(id);
-  if (!SORA_VIDEO_ID.test(videoId)) return json({ error: 'Not found' }, 404);
-  let res = await fetch(azureVideosUrl(env, `/${videoId}/content`), {
-    headers: { 'api-key': env.AZURE_OPENAI_KEY },
-  });
-  if (!res.ok && uid && env.GCS_SERVICE_ACCOUNT) {
+  let res = null;
+  if (EXPLAINER_JOB_ID.test(videoId) && uid) {
+    const headers = { 'x-ms-version': '2023-11-03' };
+    const range = request.headers.get('range');
+    if (range) headers.Range = range;
+    res = await fetch(blobUrl(env, `videos/${uid}/${videoId}.mp4`), { headers });
+  } else if (LEGACY_SORA_ID.test(videoId) && uid && env.GCS_SERVICE_ACCOUNT) {
     const token = await gcsAccessToken(env);
-    const backup = await fetch(backupObjectUrl(uid, videoId, '?alt=media'), { headers: { Authorization: `Bearer ${token}` } });
-    if (backup.ok) res = backup;
+    res = await fetch(backupObjectUrl(uid, videoId, '?alt=media'), { headers: { Authorization: `Bearer ${token}` } });
+  } else {
+    return json({ error: 'Not found' }, 404);
   }
-  if (!res.ok) return json({ error: `Sora download failed: ${res.status}` }, res.status === 404 ? 404 : 502);
-  const headers = { 'Content-Type': 'video/mp4', 'Access-Control-Allow-Origin': '*' };
-  const length = res.headers.get('content-length');
-  if (length) headers['Content-Length'] = length;
-  return new Response(res.body, { status: 200, headers });
+  if (!res.ok) return json({ error: `Video download failed: ${res.status}` }, res.status === 404 ? 404 : 502);
+  const headers = { 'Content-Type': 'video/mp4', 'Access-Control-Allow-Origin': '*', 'Accept-Ranges': 'bytes' };
+  for (const h of ['content-length', 'content-range']) {
+    const v = res.headers.get(h);
+    if (v) headers[h] = v;
+  }
+  return new Response(res.body, { status: res.status === 206 ? 206 : 200, headers });
 }
 
 // ── Ad scripts ───────────────────────────────────────────────────────
@@ -565,10 +592,10 @@ export default {
 
       if (path === '/api/create/generate' && request.method === 'POST') return handleCreateGenerate(request, env);
       if (path.startsWith('/api/create/status/') && request.method === 'GET') {
-        return handleCreateStatus(decodeURIComponent(path.split('/').pop()), env, url.origin, ctx);
+        return handleCreateStatus(decodeURIComponent(path.split('/').pop()), env, url.origin);
       }
       if (path.startsWith('/api/create/video/') && request.method === 'GET') {
-        return handleCreateVideo(decodeURIComponent(path.split('/').pop()), env);
+        return handleCreateVideo(decodeURIComponent(path.split('/').pop()), env, request);
       }
 
       return json({ error: 'Not found' }, 404);
